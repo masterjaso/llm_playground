@@ -1,7 +1,7 @@
 {
   "id": "masterjaso/flashmini-1b-loop40-tpu-v5e-8-production-worker",
   "title": "FlashMini-1B Loop40 TPU v5e-8 Production Worker",
-  "code_file": "flashmini_1b_kaggle_worker.ipynb",
+  "code_file": "flashmini-1b-loop40-tpu-v5e-8-production-worker.ipynb",
   "language": "python",
   "kernel_type": "notebook",
   "is_private": true,
@@ -13,5 +13,7 @@
     "masterjaso/flashmini-1b-loop40-checkpoints"
   ],
   "competition_sources": [],
-  "enable_internet": true
+  "enable_internet": true,
+  "kernel_sources": [],
+  "model_sources": []
 }

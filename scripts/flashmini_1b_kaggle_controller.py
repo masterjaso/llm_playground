@@ -251,18 +251,21 @@ def _ensure_worker_surface(*, smoke: bool = False, smoke_then_train: bool = Fals
     source_handle = _publish_source_dataset()
     checkpoint_handle = _ensure_checkpoint_dataset()
     machine_shape = load_env().get("FLASHMINI_KAGGLE_MACHINE_SHAPE", "TpuV5E8")
+    kernel_slug = KERNEL_ID.split("/", 1)[1]
+    notebook_name = f"{kernel_slug}.ipynb"
     metadata = {
         "id": KERNEL_ID,
         "title": "FlashMini-1B Loop40 TPU v5e-8 Production Worker"
         if os.environ.get("FLASHMINI_1B_RUN_ID") == "flashmini-1b-loop40-v1"
         else "FlashMini-1B TPU v5e-8 production worker",
-        "code_file": "flashmini_1b_kaggle_worker.ipynb",
+        "code_file": notebook_name,
         "language": "python", "kernel_type": "notebook",
         "is_private": True, "enable_gpu": False, "enable_tpu": True,
         # Current Kaggle CLI field; legacy accelerator_type is ignored on push.
         "machine_shape": machine_shape,
         "dataset_sources": [source_handle, checkpoint_handle],
-        "competition_sources": [], "enable_internet": True,
+        "competition_sources": [], "kernel_sources": [], "model_sources": [],
+        "enable_internet": True,
     }
     title_slug = "-".join(metadata["title"].lower().split())
     if title_slug != KERNEL_ID.split("/", 1)[1]:
@@ -308,7 +311,7 @@ def _ensure_worker_surface(*, smoke: bool = False, smoke_then_train: bool = Fals
             ],
         }],
     }
-    (WORKER_DIR / "flashmini_1b_kaggle_worker.ipynb").write_text(json.dumps(notebook, indent=2))
+    (WORKER_DIR / notebook_name).write_text(json.dumps(notebook, indent=2))
     # Keep a local mirror of the worker entry for dry-run inspection only.
     shutil.copyfile(
         REPO_ROOT / "scripts/flashmini_1b_kaggle_worker.py",
@@ -335,11 +338,17 @@ def run_remote(
         raise SystemExit("KAGGLE_API_KEY/KAGGLE_API_TOKEN is required for `run`; no secret was found")
     state.update({"status": "submitting", "submitted_at_utc": utc_now()})
     persist_state(state)
-    pushed = run_kaggle(["kernels", "push", "-p", str(WORKER_DIR)], timeout=1800)
+    machine_shape = env.get("FLASHMINI_KAGGLE_MACHINE_SHAPE", "TpuV5E8")
+    pushed = run_kaggle(
+        ["kernels", "push", "-p", str(WORKER_DIR), "--accelerator", machine_shape],
+        timeout=1800,
+    )
     if pushed.returncode:
         state.update({"status": "failed", "failure": "kaggle kernels push", "stderr": pushed.stderr[-1000:]})
         persist_state(state)
         raise SystemExit(pushed.stderr[-2000:] or "kaggle kernels push failed")
+    if pushed.stdout.strip():
+        print(pushed.stdout.strip())
     print("Kaggle kernel submitted; workstation remains a controller only.")
     deadline = time.monotonic() + max_wait
     last = ""
