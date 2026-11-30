@@ -61,10 +61,12 @@ class CausalAttention(nn.Module):
             persistent=False,
         )
 
-    def _rope(self, t: torch.Tensor, T: int, device: torch.device, dtype) -> torch.Tensor:
+    def _rope(
+        self, t: torch.Tensor, T: int, device: torch.device, dtype, *, offset: int = 0
+    ) -> torch.Tensor:
         """Apply rotary positional embedding to a (B, H, T, D) tensor."""
         frequencies = self.rope_theta ** (-torch.arange(0, self.head_dim, 2, device=device).float() / self.head_dim)
-        angles = torch.arange(T, device=device).float()[:, None] * frequencies[None, :]
+        angles = torch.arange(offset, offset + T, device=device).float()[:, None] * frequencies[None, :]
         angles = torch.cat((angles, angles), dim=-1)
         cos, sin = angles.cos().to(dtype), angles.sin().to(dtype)
         cos = cos[None, None, :, :]
@@ -112,6 +114,58 @@ class CausalAttention(nn.Module):
         attn = self.dropout(attn)
         out = (attn @ v).transpose(1, 2).reshape(B, T, self.num_heads * self.head_dim)
         return self.out(out)
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        *,
+        past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+        kvc_bank: tuple[torch.Tensor, torch.Tensor] | None = None,
+        position_offset: int = 0,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Causal chunk attention with position-aligned per-visit KV history."""
+        B, T, _ = x.shape
+        qkv = self.qkv(x).reshape(B, T, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+
+        new_kv = None
+        new_kvc_bank = None
+        if self.kvc_role == "source":
+            q = self._rope(q, T, x.device, q.dtype, offset=position_offset)
+            k = self._rope(k, T, x.device, k.dtype, offset=position_offset)
+            current_k = self.quantizer.quantize_dequantize(k)
+            current_v = self.quantizer.quantize_dequantize(v)
+            if past_key_value is not None:
+                current_k = torch.cat((past_key_value[0], current_k), dim=-2)
+                current_v = torch.cat((past_key_value[1], current_v), dim=-2)
+            keys, values = current_k, current_v
+            new_kv = (current_k, current_v)
+            new_kvc_bank = new_kv
+        elif self.kvc_role == "reuse":
+            if kvc_bank is None:
+                raise RuntimeError("KVC reuse visit has no source-layer KV history")
+            q = self._rope(q, T, x.device, q.dtype, offset=position_offset)
+            keys, values = kvc_bank
+        else:
+            q = self._rope(q, T, x.device, q.dtype, offset=position_offset)
+            k = self._rope(k, T, x.device, k.dtype, offset=position_offset)
+            if past_key_value is not None:
+                k = torch.cat((past_key_value[0], k), dim=-2)
+                v = torch.cat((past_key_value[1], v), dim=-2)
+            keys, values = k, v
+            new_kv = (k, v)
+
+        past_steps = keys.shape[-2] - T
+        q_positions = past_steps + torch.arange(T, device=x.device)
+        k_positions = torch.arange(keys.shape[-2], device=x.device)
+        causal_mask = k_positions[None, :] <= q_positions[:, None]
+        out = F.scaled_dot_product_attention(
+            q, keys, values, attn_mask=causal_mask[None, None, :, :], is_causal=False,
+            dropout_p=self.dropout.p if self.training else 0.0,
+        )
+        out = self.out(out.transpose(1, 2).reshape(B, T, self.num_heads * self.head_dim))
+        return out, new_kv, new_kvc_bank
 
 
 class Block(nn.Module):
@@ -203,6 +257,46 @@ class Block(nn.Module):
             h = h + moe_out
         return h, stats
 
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        *,
+        visit_cache: dict,
+        kvc_bank=None,
+        position_offset: int,
+    ) -> tuple[torch.Tensor, dict, dict, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Run one causal chunk and update only this block visit's history."""
+        if self.architecture_version < 3:
+            raise NotImplementedError("cached decoding is implemented for FlashMini v3")
+        stats: dict = {}
+        mixed, residual, injection = self.attn_hyper_connection.read_with_injection(x)
+        role = getattr(self.mixer, "kvc_role", None)
+        if isinstance(self.mixer, CausalAttention):
+            mixer_out, kv, produced_bank = self.mixer.forward_cached(
+                self.norm1(mixed),
+                past_key_value=visit_cache.get("kv"),
+                kvc_bank=kvc_bank,
+                position_offset=position_offset,
+            )
+            if kv is not None:
+                visit_cache["kv"] = kv
+            if produced_bank is not None:
+                kvc_bank = produced_bank
+                stats["kvc_bank"] = produced_bank
+        elif isinstance(self.mixer, GatedDeltaNet):
+            mixer_out, mixer_state = self.mixer.forward_cached(
+                self.norm1(mixed), state=visit_cache.get("gdn")
+            )
+            visit_cache["gdn"] = mixer_state
+        else:
+            raise TypeError(f"unsupported cached mixer {type(self.mixer).__name__}")
+        h = self.attn_hyper_connection.write(residual, mixer_out, injection)
+        mixed, residual, injection = self.mlp_hyper_connection.read_with_injection(h)
+        moe_out, moe_stats = self.moe(self.norm2(mixed))
+        stats.update(moe_stats)
+        h = self.mlp_hyper_connection.write(residual, moe_out, injection)
+        return h, stats, visit_cache, kvc_bank
+
 
 class FlashMiniModel(nn.Module):
     def __init__(self, config: FlashMiniConfig):
@@ -215,6 +309,17 @@ class FlashMiniModel(nn.Module):
         self.blocks = nn.ModuleList(
             [Block(config, config.is_attention_layer(i), kvc_role=config.kvc_role(i)) for i in range(config.num_layers)]
         )
+        if config.loop_enabled:
+            # Each gate controls how much of the previous middle-pass message
+            # is added to the fixed prelude state before the next shared pass.
+            # Logits start nearly closed (sigmoid(-8) ~= 3.35e-4), while still
+            # allowing gradients to teach the communication path immediately.
+            self.loop_gates = nn.Parameter(torch.full(
+                (config.loop_middle_passes - 1, config.hc_count * config.d_model),
+                float(config.loop_gate_init_logit),
+            ))
+        else:
+            self.register_parameter("loop_gates", None)
         self.norm_f = nn.LayerNorm(config.d_model) if config.architecture_version == 2 else nn.Identity()
         self.head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         # Tie embeddings and head
@@ -397,6 +502,168 @@ class FlashMiniModel(nn.Module):
         x = self.norm_f(x)
         return {"logits": self.head(x)}
 
+    def _forward_looped(self, input_ids, *, ple_enabled=None, stats_device=None) -> dict:
+        """Run the shared middle block range repeatedly with gated messages."""
+        start = int(self.config.loop_middle_start) - 1
+        end = int(self.config.loop_middle_end)
+        stats: dict = {}
+        x = self.embed(input_ids)
+        if self.config.architecture_version >= 3:
+            x = x.repeat(1, 1, self.config.hc_count)
+        x, kvc_bank, stats = self._run_blocks(
+            x, 0, start, input_ids=input_ids, ple_enabled=ple_enabled,
+            stats=stats, stats_device=stats_device,
+        )
+        prelude = x
+        previous_pass = None
+        for pass_index in range(self.config.loop_middle_passes):
+            if pass_index == 0:
+                pass_input = prelude
+            else:
+                gate = torch.sigmoid(self.loop_gates[pass_index - 1]).to(
+                    device=prelude.device, dtype=prelude.dtype
+                )
+                pass_input = prelude + gate.view(1, 1, -1) * previous_pass
+            x, _, stats = self._run_blocks(
+                pass_input, start, end, input_ids=input_ids,
+                kvc_bank=kvc_bank, ple_enabled=ple_enabled,
+                stats=stats, stats_device=stats_device,
+            )
+            previous_pass = x
+        x, _, stats = self._run_blocks(
+            previous_pass, end, len(self.blocks), input_ids=input_ids,
+            kvc_bank=kvc_bank, ple_enabled=ple_enabled,
+            stats=stats, stats_device=stats_device,
+        )
+        return {"hidden": x, "stats": stats}
+
+    def _run_cached_blocks(
+        self,
+        x,
+        start,
+        end,
+        *,
+        all_input_ids,
+        current_steps,
+        position_offset,
+        pass_index,
+        cache,
+        ple_enabled,
+        stats,
+    ):
+        kvc_bank = None
+        visits = cache["visits"]
+        for layer_index in range(start, end):
+            block = self.blocks[layer_index]
+            x = x.to(next(block.parameters()).device)
+            visit_id = f"layer:{layer_index}:pass:{pass_index}"
+            visit_cache = visits.setdefault(visit_id, {})
+            if self.ple is not None and layer_index == self.config.ple.injection_layer:
+                ple_hidden = cache["ple_hidden"].get(visit_id)
+                current_hidden = x
+                full_hidden = (
+                    current_hidden if ple_hidden is None
+                    else torch.cat((ple_hidden, current_hidden), dim=1)
+                )
+                cache["ple_hidden"][visit_id] = full_hidden
+                enabled = True if ple_enabled is None else ple_enabled
+                ple_full = self.ple.forward_with_ablation(
+                    all_input_ids.to(x.device), enabled, full_hidden
+                )
+                x = x + ple_full[:, -current_steps:]
+                stats["ple_active"] = float(enabled)
+                if enabled:
+                    stats.setdefault("ple_scale", []).append(
+                        getattr(self.ple, "scale", torch.zeros(1, device=x.device)).detach().tanh()
+                    )
+            x, block_stats, visit_cache, kvc_bank = block.forward_cached(
+                x,
+                visit_cache=visit_cache,
+                kvc_bank=kvc_bank,
+                position_offset=position_offset,
+            )
+            visits[visit_id] = visit_cache
+            for key, value in block_stats.items():
+                if key == "kvc_bank":
+                    continue
+                stats.setdefault(key, []).append(value)
+        return x, stats
+
+    def forward_cached(self, input_ids: torch.Tensor, cache: dict | None = None) -> dict:
+        """Prefill or continue causal decoding with a cache per block visit.
+
+        Looped middle passes have independent attention KV, convolution context,
+        and Gated DeltaNet recurrent state despite sharing the same weights.
+        """
+        if not self.config.loop_enabled:
+            raise ValueError("forward_cached is available only for the loop40 model")
+        if input_ids.ndim != 2 or input_ids.dtype != torch.long or input_ids.shape[1] == 0:
+            raise ValueError("cached FlashMini input_ids must be non-empty rank-two int64")
+        if self.training:
+            raise ValueError("cached decoding requires model.eval()")
+        cache = {} if cache is None else cache
+        cache.setdefault("schema_version", 1)
+        cache.setdefault("tokens_seen", 0)
+        cache.setdefault("input_ids", None)
+        cache.setdefault("visits", {})
+        cache.setdefault("ple_hidden", {})
+        if cache["input_ids"] is not None and cache["input_ids"].shape[0] != input_ids.shape[0]:
+            raise ValueError("cached FlashMini batch size cannot change mid-generation")
+        previous_ids = cache["input_ids"]
+        all_input_ids = input_ids if previous_ids is None else torch.cat((previous_ids, input_ids), dim=1)
+        position_offset = int(cache["tokens_seen"])
+        current_steps = input_ids.shape[1]
+        if all_input_ids.shape[1] > self.config.max_seq_len:
+            raise ValueError("cached FlashMini input exceeds max_seq_len")
+        cache["input_ids"] = all_input_ids
+
+        stats: dict = {}
+        x = self.embed(input_ids)
+        x = x.repeat(1, 1, self.config.hc_count)
+        if self.config.loop_enabled:
+            start = int(self.config.loop_middle_start) - 1
+            end = int(self.config.loop_middle_end)
+            x, stats = self._run_cached_blocks(
+                x, 0, start, all_input_ids=all_input_ids, current_steps=current_steps,
+                position_offset=position_offset, pass_index="single", cache=cache,
+                ple_enabled=True, stats=stats,
+            )
+            prelude = x
+            previous_pass = None
+            for pass_index in range(self.config.loop_middle_passes):
+                if pass_index == 0:
+                    pass_input = prelude
+                else:
+                    gate = torch.sigmoid(self.loop_gates[pass_index - 1]).to(
+                        device=prelude.device, dtype=prelude.dtype
+                    )
+                    pass_input = prelude + gate.view(1, 1, -1) * previous_pass
+                previous_pass, stats = self._run_cached_blocks(
+                    pass_input, start, end, all_input_ids=all_input_ids,
+                    current_steps=current_steps, position_offset=position_offset,
+                    pass_index=pass_index, cache=cache, ple_enabled=True, stats=stats,
+                )
+            x, stats = self._run_cached_blocks(
+                previous_pass, end, len(self.blocks), all_input_ids=all_input_ids,
+                current_steps=current_steps, position_offset=position_offset,
+                pass_index="single", cache=cache, ple_enabled=True, stats=stats,
+            )
+        else:  # guarded above; retained to make the schedule's control flow explicit
+            raise AssertionError("loop40 schedule unexpectedly disabled")
+        logits = self.pipeline_output(x)["logits"]
+        cache["tokens_seen"] = position_offset + current_steps
+        return {"logits": logits, "stats": stats, "cache": cache}
+
+    def prefill(self, input_ids: torch.Tensor, cache: dict | None = None) -> dict:
+        """Process a prompt chunk and return its logits plus the visit cache."""
+        return self.forward_cached(input_ids, cache=cache)
+
+    def decode(self, input_ids: torch.Tensor, cache: dict) -> dict:
+        """Process exactly one generated token with the visit cache."""
+        if input_ids.shape[1] != 1:
+            raise ValueError("decode accepts exactly one token per call")
+        return self.forward_cached(input_ids, cache=cache)
+
     @staticmethod
     def pipeline_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """Cross-entropy over a flattened logit/label pair (mean over tokens)."""
@@ -413,9 +680,14 @@ class FlashMiniModel(nn.Module):
         Returns dict with 'logits' (or 'loss'), and 'stats' (routing/ple stats).
         """
         stats_device = self.embed.weight.device
-        staged = self.pipeline_stage0(
-            input_ids, ple_enabled=ple_enabled, stats_device=stats_device
-        )
+        if self.config.loop_enabled:
+            staged = self._forward_looped(
+                input_ids, ple_enabled=ple_enabled, stats_device=stats_device
+            )
+        else:
+            staged = self.pipeline_stage0(
+                input_ids, ple_enabled=ple_enabled, stats_device=stats_device
+            )
         result: dict = {
             "logits": self.pipeline_output(staged["hidden"])["logits"],
             "stats": staged["stats"],

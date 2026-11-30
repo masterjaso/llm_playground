@@ -150,6 +150,35 @@ def train_xla(
                           tokens_per_sec_recent=recent_rate, tokens_per_sec_session=session_rate,
                           tokens_per_sec_lifetime=session_rate, checkpoint_state="none")
         boundary = checkpoint_boundary(previous_tokens, batch_tokens, interval=config.checkpoint_interval_tokens)
+        # The first complete optimizer update is immediately made durable.
+        # This closes the otherwise long gap between TPU allocation and the
+        # first token-threshold checkpoint, when a session interruption would
+        # lose its entire initial run.
+        if checkpoint and initial_step == 0 and step == 1 and boundary is None:
+            startup_row = {
+                "checkpoint_reason": "first_optimizer_step",
+                "checkpoint_threshold_tokens": None,
+                "actual_tokens_seen": tokens_seen,
+                "overshoot_tokens": 0,
+                "global_step": step,
+                "exact_tokens": tokens_seen,
+                "loss": last_loss,
+                "ema_loss": ema_loss,
+                "recent_tokens_per_sec": recent_rate,
+                "session_tokens_per_sec": session_rate,
+                "data_cursor": dataset.state() if stream_mode else (
+                    sampler.state() if hasattr(sampler, "state") else None
+                ),
+            }
+            saved = checkpoint({**startup_row, "step": step, "sampler_state": startup_row["data_cursor"]}) or {}
+            startup_row.update(saved)
+            checkpoint_rows.append(startup_row)
+            status.update(
+                progress=False, event="first_optimizer_step_checkpoint", phase="training",
+                global_step=step, global_exact_tokens=tokens_seen,
+                checkpoint_state="verified", latest_checkpoint=startup_row.get("latest_checkpoint"),
+                latest_checkpoint_sha256=startup_row.get("checkpoint_sha256"),
+            )
         if boundary is not None:
             row = {**boundary, "global_step": step, "loss": last_loss,
                    "ema_loss": ema_loss, "recent_tokens_per_sec": recent_rate,

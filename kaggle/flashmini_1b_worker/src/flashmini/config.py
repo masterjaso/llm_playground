@@ -8,6 +8,7 @@ schema used across every A/B/C and scale run.
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass, field
 
 
@@ -163,6 +164,12 @@ class FlashMiniConfig:
     hc_count: int = 4
     hc_lowrank: int | None = None
     rope_theta: float = 10000.0
+    # Optional shared-weight middle loop. Layer numbers here are one-based so
+    # the frozen schedule reads exactly like the architecture document.
+    loop_middle_start: int | None = None
+    loop_middle_end: int | None = None
+    loop_middle_passes: int = 1
+    loop_gate_init_logit: float = -8.0
 
     def __post_init__(self) -> None:
         if self.architecture_version not in (2, 3):
@@ -173,6 +180,20 @@ class FlashMiniConfig:
             raise ValueError("hc_count must be positive")
         if self.hc_lowrank is not None and self.hc_lowrank <= 0:
             raise ValueError("hc_lowrank must be positive")
+        if self.loop_middle_start is None and self.loop_middle_end is None:
+            if self.loop_middle_passes != 1:
+                raise ValueError("loop_middle_passes must be 1 when no middle loop is configured")
+        elif self.loop_middle_start is None or self.loop_middle_end is None:
+            raise ValueError("loop_middle_start and loop_middle_end must be configured together")
+        else:
+            if self.architecture_version != 3:
+                raise ValueError("the shared-weight middle loop requires architecture_version=3")
+            if not (1 <= self.loop_middle_start <= self.loop_middle_end <= self.num_layers):
+                raise ValueError("loop middle layer bounds must be valid one-based layer numbers")
+            if self.loop_middle_passes < 2:
+                raise ValueError("a configured middle loop must run at least twice")
+            if not math.isfinite(float(self.loop_gate_init_logit)):
+                raise ValueError("loop_gate_init_logit must be finite")
         if self.architecture_version == 3:
             if self.head_dim % 2 or self.rope_theta <= 1:
                 raise ValueError("v3 rotary attention requires even head_dim and rope_theta > 1")
@@ -250,6 +271,16 @@ class FlashMiniConfig:
         if idx == self.attention_layers[1]:
             return "reuse"
         return None
+
+    @property
+    def loop_enabled(self) -> bool:
+        return self.loop_middle_start is not None
+
+    @property
+    def loop_gate_parameter_count(self) -> int:
+        if not self.loop_enabled:
+            return 0
+        return (self.loop_middle_passes - 1) * self.hc_count * self.d_model
 
     def to_dict(self) -> dict:
         values = dataclasses.asdict(self)

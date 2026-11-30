@@ -80,7 +80,9 @@ class GatedDeltaNet(nn.Module):
             return torch.float32
         return dtype
 
-    def _project(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def _project(
+        self, x: torch.Tensor, *, conv_history: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, ...]:
         """Project inputs and prepare numerically stable recurrence scalars."""
 
         work_dtype = self._work_dtype(x.dtype)
@@ -94,7 +96,12 @@ class GatedDeltaNet(nn.Module):
 
         if self.short_conv is not None:
             kernel = self.short_conv.kernel_size[0]
-            xc = F.pad(x.transpose(1, 2), (kernel - 1, 0))
+            if conv_history is None:
+                xc = F.pad(x.transpose(1, 2), (kernel - 1, 0))
+            else:
+                missing = max(0, kernel - 1 - conv_history.shape[1])
+                history = F.pad(conv_history.transpose(1, 2), (missing, 0)).transpose(1, 2)
+                xc = torch.cat((history, x), dim=1).transpose(1, 2)
             xc = self.short_conv(xc).transpose(1, 2)
             k = k + xc[..., : self.config.d_state].to(work_dtype)
 
@@ -140,6 +147,7 @@ class GatedDeltaNet(nn.Module):
         v: torch.Tensor,
         beta: torch.Tensor,
         log_decay: torch.Tensor,
+        initial_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reference recurrence used for focused equivalence checks.
 
@@ -148,7 +156,10 @@ class GatedDeltaNet(nn.Module):
         """
 
         batch, steps, state_dim = q.shape
-        state = torch.zeros(batch, state_dim, state_dim, device=q.device, dtype=q.dtype)
+        state = (
+            torch.zeros(batch, state_dim, state_dim, device=q.device, dtype=q.dtype)
+            if initial_state is None else initial_state.to(device=q.device, dtype=q.dtype)
+        )
         outputs: list[torch.Tensor] = []
         for t in range(steps):
             a_t = torch.exp(log_decay[:, t])
@@ -266,3 +277,45 @@ class GatedDeltaNet(nn.Module):
         if self.residual_in_mixer:
             return output + self.norm(x)
         return output
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        *,
+        state: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Process a causal chunk while retaining this visit's exact history.
+
+        Recurrent state and short-convolution context are deliberately kept
+        separate per block visit, which is required when the middle blocks are
+        shared and executed repeatedly.
+        """
+        state = {} if state is None else state
+        batch, steps, _ = x.shape
+        if steps == 0:
+            return x, state
+        conv_history = state.get("conv_history")
+        q, k, v, beta, log_decay, gate = self._project(x, conv_history=conv_history)
+        recurrence_context = (
+            torch.autocast(device_type=x.device.type, enabled=False)
+            if x.device.type in ("cuda", "cpu")
+            else contextlib.nullcontext()
+        )
+        with recurrence_context:
+            recurrent, recurrent_state = self._sequential_recurrence(
+                q, k, v, beta, log_decay, state.get("recurrent_state")
+            )
+            output = gate * recurrent
+        output = self.w_out(output.to(self.w_out.weight.dtype))
+        if self.residual_in_mixer:
+            output = output + self.norm(x)
+        if self.short_conv is not None:
+            keep = self.short_conv.kernel_size[0] - 1
+            history = x if conv_history is None else torch.cat((conv_history, x), dim=1)
+            new_conv_history = history[:, -keep:] if keep else history[:, :0]
+        else:
+            new_conv_history = x[:, :0]
+        return output, {
+            "recurrent_state": recurrent_state,
+            "conv_history": new_conv_history,
+        }
