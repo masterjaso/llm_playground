@@ -53,6 +53,22 @@ def run_kaggle(args: list[str], *, timeout: int = 600) -> subprocess.CompletedPr
                           timeout=timeout, env=load_env(), check=False)
 
 
+def classify_kernel_push(pushed: subprocess.CompletedProcess) -> tuple[str, str] | None:
+    """Recognize Kaggle push rejections even when the CLI exits successfully."""
+    push_output = "\n".join(
+        part.strip() for part in (pushed.stdout or "", pushed.stderr or "") if part.strip()
+    )
+    error_line = next(
+        (line for line in push_output.splitlines() if "kernel push error:" in line.lower()),
+        None,
+    )
+    if error_line and "maximum batch tpu session count" in error_line.lower():
+        return "waiting_for_tpu_slot", error_line
+    if pushed.returncode or error_line:
+        return "failed", error_line or push_output[-1000:] or "kaggle kernels push failed"
+    return None
+
+
 def write_json(path: Path, value: dict[str, Any]) -> None:
     from flashmini.observability import atomic_write_json
     atomic_write_json(path, value)
@@ -343,12 +359,32 @@ def run_remote(
         ["kernels", "push", "-p", str(WORKER_DIR), "--accelerator", machine_shape],
         timeout=1800,
     )
-    if pushed.returncode:
-        state.update({"status": "failed", "failure": "kaggle kernels push", "stderr": pushed.stderr[-1000:]})
+    rejection = classify_kernel_push(pushed)
+    push_output = "\n".join(
+        part.strip() for part in (pushed.stdout or "", pushed.stderr or "") if part.strip()
+    )
+    if rejection:
+        status, reason = rejection
+        if status == "waiting_for_tpu_slot":
+            state.update({
+                "status": "waiting_for_tpu_slot",
+                "failure": reason,
+                "external_blocker": (
+                    "Kaggle account TPU batch-session limit is occupied by another run; "
+                    "retry after that session releases its slot"
+                ),
+            })
+            persist_state(state)
+            print(reason)
+            return 3
+        state.update({
+            "status": "failed", "failure": "kaggle kernels push",
+            "stderr": reason[-1000:],
+        })
         persist_state(state)
-        raise SystemExit(pushed.stderr[-2000:] or "kaggle kernels push failed")
-    if pushed.stdout.strip():
-        print(pushed.stdout.strip())
+        raise SystemExit(reason[-2000:])
+    if push_output:
+        print(push_output)
     print("Kaggle kernel submitted; workstation remains a controller only.")
     deadline = time.monotonic() + max_wait
     last = ""
