@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 
@@ -28,8 +29,8 @@ class TPUBackendConfig:
     compile_timeout_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
-        if int(self.world_size) != 8:
-            raise ValueError("FlashMini production targets all eight TPU v5e devices")
+        if not 1 <= int(self.world_size) <= 8:
+            raise ValueError("FlashMini supports a TPU mesh from one to eight devices")
         if int(self.sequence_length) <= 0 or not self.static_shapes:
             raise ValueError("TPU backend requires a positive static sequence shape")
         if self.dtype != "bfloat16":
@@ -193,6 +194,8 @@ def validate_topology(*, expected_world_size: int = 8, allow_local_cpu: bool = F
         raise RuntimeError(
             f"expected {expected_world_size} XLA devices, got {topology.get('world_size')}"
         )
+    if not topology.get("spmd_enabled"):
+        raise RuntimeError("PyTorch/XLA SPMD must be enabled for the single-process TPU worker")
     return {**topology, "validated": True}
 
 
@@ -253,12 +256,27 @@ class TPUBackend:
         self.config = config or TPUBackendConfig()
         self.xm, self.xr = _xla_modules()
         self.device: torch.device | None = None
+        self.xs = None
+        self.mesh = None
+        self.spmd = False
+        self._checkpoint_runtime_initialized = False
         self.step_count = 0
         self.compile_count = 0
 
     def initialize(self, *, cache_identity: dict[str, Any] | None = None) -> dict[str, Any]:
         topology = validate_topology(expected_world_size=self.config.world_size)
         self.device = self.xm.xla_device()
+        try:
+            import torch_xla.distributed.spmd as xs
+        except ImportError as exc:
+            raise RuntimeError("PyTorch/XLA SPMD APIs are required for TPU training") from exc
+        self.xs = xs
+        self.spmd = True
+        self.mesh = xs.Mesh(
+            np.arange(self.config.world_size),
+            (self.config.world_size, 1),
+            ("fsdp", "model"),
+        )
         cache = None
         if self.config.cache_dir and cache_identity:
             cache = XLACompileCache(self.config.cache_dir, identity=cache_identity).initialize()
@@ -270,23 +288,77 @@ class TPUBackend:
         return value.to(self.device)
 
     def shard_model(self, model: torch.nn.Module) -> torch.nn.Module:
-        """Wrap the model in XLA FSDP; never fall back to replicated 1B state."""
-        if self.xm is None or self.device is None:
+        """Shard parameters and batch activations over the SPMD TPU mesh."""
+        if self.xm is None or self.device is None or self.xs is None or self.mesh is None:
             raise RuntimeError("TPUBackend.initialize must run before shard_model")
         try:
-            from torch_xla.distributed.fsdp import XlaFullyShardedDataParallel
+            from torch_xla.experimental.spmd_fully_sharded_data_parallel import (
+                SpmdFullyShardedDataParallel,
+            )
         except ImportError as exc:
-            raise RuntimeError("PyTorch/XLA FSDP is required for the 1B TPU state") from exc
-        # The wrapper owns parameter and optimizer-state sharding across the
-        # PJRT world.  A caller may still provide an explicit SPMD mesh when a
-        # newer runtime exposes one; the model semantics and names remain
-        # backend-neutral.
-        return XlaFullyShardedDataParallel(model.to(self.device), sync_module_states=True)
+            raise RuntimeError("PyTorch/XLA SPMD FSDP is required for the 1B TPU state") from exc
+
+        def shard_output(output: Any, mesh: Any) -> None:
+            if not isinstance(output, dict) or not isinstance(output.get("logits"), torch.Tensor):
+                raise TypeError("FlashMini SPMD FSDP requires a logits mapping from forward")
+            def mark_output_tensor(value: torch.Tensor, partition_spec: tuple[Any, ...]) -> None:
+                # PyTorch/XLA 2.8 can return XLAShardedTensor wrappers without
+                # their `global_tensor` backing attribute. The input batch is
+                # already sharded on `fsdp`, so SPMD propagates that activation
+                # sharding through these outputs; attempting to re-mark such a
+                # wrapper raises before the first training step.
+                if value.__class__.__module__.endswith("xla_sharded_tensor"):
+                    return
+                self.xs.mark_sharding(value, mesh, partition_spec)
+
+            mark_output_tensor(output["logits"], ("fsdp", None, None))
+            loss = output.get("loss")
+            if isinstance(loss, torch.Tensor) and loss.ndim == 0:
+                mark_output_tensor(loss, ())
+            stats = output.get("stats") or {}
+            aux = stats.get("router_aux_loss") if isinstance(stats, dict) else None
+            aux_values = aux if isinstance(aux, (list, tuple)) else (aux,)
+            for value in aux_values:
+                if isinstance(value, torch.Tensor) and value.ndim == 0:
+                    mark_output_tensor(value, ())
+
+        return SpmdFullyShardedDataParallel(
+            model.to(self.device), mesh=self.mesh, shard_output=shard_output
+        )
+
+    def shard_batch(self, input_ids: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.spmd or self.xs is None or self.mesh is None:
+            raise RuntimeError("SPMD backend must be initialized before sharding a batch")
+        if input_ids.ndim != 2 or labels.shape != input_ids.shape:
+            raise ValueError("SPMD TPU batches require matching rank-two inputs and labels")
+        return (
+            self.xs.mark_sharding(input_ids, self.mesh, ("fsdp", None)),
+            self.xs.mark_sharding(labels, self.mesh, ("fsdp", None)),
+        )
+
+    def initialize_checkpoint_runtime(self) -> None:
+        """Initialize the CPU process group required by SPMD distributed checkpointing."""
+        if not self.spmd or self.xr is None:
+            raise RuntimeError("SPMD must be initialized before checkpoint runtime")
+        if self._checkpoint_runtime_initialized:
+            return
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            # Register the XLA rendezvous handler; SPMD collectives themselves
+            # remain compiler-managed, while DCP coordinates through Gloo.
+            import torch_xla.distributed.xla_backend  # noqa: F401
+
+            dist.init_process_group("gloo", init_method="xla://")
+        self._checkpoint_runtime_initialized = True
 
     def optimizer_step(self, optimizer: torch.optim.Optimizer, *, barrier: bool = True) -> None:
         if self.xm is None:
             raise RuntimeError("PyTorch/XLA is unavailable")
-        self.xm.optimizer_step(optimizer, barrier=barrier)
+        if self.spmd:
+            optimizer.step()
+        else:
+            self.xm.optimizer_step(optimizer, barrier=barrier)
         self.step_count += 1
 
     def mark_step(self) -> None:

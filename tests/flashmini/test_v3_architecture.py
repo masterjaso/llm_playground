@@ -12,6 +12,7 @@ from flashmini.config import FlashMiniConfig, GatedDeltaNetConfig, MoEConfig, PL
 from flashmini.models import FlashMiniModel
 from flashmini.models.gated_delta_net import GatedDeltaNet
 from flashmini.models.hyperconnection import GatedResidual
+from flashmini.models.moe import MoE, _dense_xla_dispatch
 from flashmini.models.ple import PLEV3
 
 
@@ -23,6 +24,40 @@ def config(variant="c", seq_len=16):
         gdn=GatedDeltaNetConfig(d_state=4, chunk_size=4),
         ple=PLEConfig(ngram_vocab_size_base=37, heads_per_ngram=2,
                       embed_dim=16, eos_id=31, offload="cpu"))
+
+
+def test_dense_xla_dispatch_matches_sparse_topk_forward_and_gradients():
+    torch.manual_seed(23)
+    moe = MoE(4, MoEConfig(num_experts=3, top_k=2, expert_intermediate=7))
+    flat = torch.randn(6, 4, requires_grad=True)
+    gate_logits = torch.randn(6, 2, requires_grad=True)
+    weights = torch.softmax(gate_logits, dim=-1)
+    indices = torch.tensor([[0, 2], [1, 0], [2, 1], [0, 1], [2, 0], [1, 2]])
+
+    dense = _dense_xla_dispatch(flat, indices, weights, moe.experts)
+    dense_grads = torch.autograd.grad(
+        dense.square().sum(), (flat, gate_logits, *moe.experts.parameters()), retain_graph=True
+    )
+
+    sparse = torch.zeros_like(flat)
+    flat_indices = indices.reshape(-1)
+    order = torch.argsort(flat_indices, stable=True)
+    counts = torch.bincount(flat_indices, minlength=moe.config.num_experts).tolist()
+    start = 0
+    for expert_id, count in enumerate(counts):
+        rows = order[start : start + count]
+        start += count
+        token_ids = torch.div(rows, moe.config.top_k, rounding_mode="floor")
+        slots = rows - token_ids * moe.config.top_k
+        contribution = moe.experts[expert_id](flat[token_ids]) * weights[token_ids, slots, None]
+        sparse.index_add_(0, token_ids, contribution)
+    sparse_grads = torch.autograd.grad(
+        sparse.square().sum(), (flat, gate_logits, *moe.experts.parameters())
+    )
+
+    torch.testing.assert_close(dense, sparse, rtol=1e-6, atol=1e-7)
+    for dense_grad, sparse_grad in zip(dense_grads, sparse_grads):
+        torch.testing.assert_close(dense_grad, sparse_grad, rtol=1e-6, atol=1e-7)
 
 
 @pytest.mark.parametrize("variant", ["a", "b", "c"])
@@ -129,6 +164,42 @@ def test_ple_nonzero_convolution_causality_and_eos_isolation():
     assert torch.count_nonzero(ple.forward_with_ablation(x, False, hidden)) == 0
     assert not torch.equal(ple._ngram_keys(torch.tensor([[1, 2, 7]]))[:, -1],
                            ple._ngram_keys(torch.tensor([[4, 5, 7]]))[:, -1])
+
+
+def test_ple_shift_right_respects_eos_segments():
+    ple = PLEV3(config().ple)
+    tokens = torch.tensor([[1, 2, 31, 4, 5, 31, 6]])
+    assert torch.equal(
+        ple._shift_right_ignore_eos(tokens, 1),
+        torch.tensor([[31, 1, 2, 31, 4, 5, 31]]),
+    )
+    assert torch.equal(
+        ple._shift_right_ignore_eos(tokens, 2),
+        torch.tensor([[31, 31, 1, 31, 31, 4, 31]]),
+    )
+
+
+def test_ple_short_conv_matches_segmented_causal_reference():
+    ple = PLEV3(config().ple)
+    torch.manual_seed(23)
+    with torch.no_grad():
+        ple.conv1d.weight.copy_(torch.randn_like(ple.conv1d.weight))
+    input_ids = torch.tensor([
+        [1, 2, 31, 4, 5, 31, 6, 7],
+        [8, 31, 9, 10, 11, 12, 31, 13],
+    ])
+    values = torch.randn(input_ids.shape[0], input_ids.shape[1], ple.conv1d.in_channels)
+    expected = torch.zeros_like(values)
+    weights = ple.conv1d.weight[:, 0, :]
+    for batch in range(input_ids.shape[0]):
+        for position in range(input_ids.shape[1]):
+            for tap in range(ple.conv_kernel_size):
+                source = position - ple.conv_dilation * (ple.conv_kernel_size - 1 - tap)
+                if source < 0 or torch.any(input_ids[batch, source:position] == ple.eos_id):
+                    continue
+                expected[batch, position] += values[batch, source] * weights[:, tap]
+    expected = torch.nn.functional.silu(expected)
+    torch.testing.assert_close(ple._short_conv(values, input_ids), expected)
 
 
 def test_official_configs_matched_and_v2_refused(tmp_path):

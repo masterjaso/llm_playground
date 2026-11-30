@@ -29,6 +29,7 @@ from flashmini.production_checkpoint import (
     DurableCheckpointManager,
     FilesystemRemoteBackend,
     KaggleDatasetRemoteBackend,
+    load_spmd_checkpoint,
     save_full_checkpoint,
     verify_checkpoint,
 )
@@ -156,6 +157,108 @@ def test_full_checkpoint_remote_replacement(tmp_path):
                                    config=config, identity=identity, data_cursor={"offset": 2})
     assert Path(result["local_path"]).is_dir()
     assert (tmp_path / "remote/LATEST.json").is_file()
+
+
+def test_spmd_checkpoint_preserves_shard_tree_through_remote_roundtrip(tmp_path, monkeypatch):
+    import torch.distributed.checkpoint as dist_cp
+
+    def fake_save(*, state_dict, storage_writer, planner):
+        del planner
+        torch.save(state_dict, Path(storage_writer) / "shards.pt")
+
+    def fake_load(*, state_dict, storage_reader, planner):
+        del planner
+        saved = torch.load(Path(storage_reader) / "shards.pt", map_location="cpu", weights_only=False)
+        state_dict.update(saved)
+
+    monkeypatch.setattr(dist_cp, "save", fake_save)
+    monkeypatch.setattr(dist_cp, "load", fake_load)
+    monkeypatch.setattr(dist_cp, "FileSystemWriter", lambda path: Path(path))
+    monkeypatch.setattr(dist_cp, "FileSystemReader", lambda path: Path(path))
+    xla_root = types.ModuleType("torch_xla")
+    xla_root.__path__ = []
+    experimental = types.ModuleType("torch_xla.experimental")
+    experimental.__path__ = []
+    xla_dcp = types.ModuleType("torch_xla.experimental.distributed_checkpoint")
+    xla_dcp.SPMDSavePlanner = lambda: object()
+    xla_dcp.SPMDLoadPlanner = lambda: object()
+    xla_dcp.prime_optimizer = lambda optimizer: None
+    monkeypatch.setitem(sys.modules, "torch_xla", xla_root)
+    monkeypatch.setitem(sys.modules, "torch_xla.experimental", experimental)
+    monkeypatch.setitem(sys.modules, "torch_xla.experimental.distributed_checkpoint", xla_dcp)
+
+    config = FlashMiniConfig(vocab_size=17, d_model=8, num_layers=1, num_heads=1,
+                             head_dim=8, max_seq_len=4)
+    model = FlashMiniModel(config)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    identity = {"model_config_sha256": __import__("flashmini.production", fromlist=["model_config_sha256"]).model_config_sha256(config)}
+    remote = FilesystemRemoteBackend(tmp_path / "remote")
+    manager = DurableCheckpointManager(tmp_path / "local", remote)
+
+    result = manager.save_and_sync(
+        step=1,
+        spmd=True,
+        model=model,
+        optimizer=optimizer,
+        exact_tokens=8,
+        config=config,
+        identity=identity,
+        data_cursor={"offset": 1},
+    )
+
+    local_checkpoint = Path(result["local_path"])
+    remote_checkpoint = remote.latest_path()
+    assert remote_checkpoint is not None
+    assert (local_checkpoint / "dcp/shards.pt").is_file()
+    assert (remote_checkpoint / "dcp/shards.pt").is_file()
+    assert verify_checkpoint(remote_checkpoint)["format"] == "spmd_dcp_v1"
+    restored = load_spmd_checkpoint(
+        local_checkpoint, model=model, optimizer=optimizer, expected_identity=identity
+    )
+    assert restored["data_cursor"] == {"offset": 1}
+    assert restored["step"] == 1
+
+    provider = tmp_path / "kaggle_provider"
+
+    def dataset_upload(handle, local_dir, version_notes=""):
+        assert handle == "owner/checkpoints"
+        assert "checkpoint" in version_notes
+        if provider.exists():
+            shutil.rmtree(provider)
+        shutil.copytree(local_dir, provider)
+
+    def dataset_download(handle, *, output_dir, force_download=False):
+        assert handle == "owner/checkpoints"
+        assert force_download is True
+        shutil.copytree(provider, output_dir, dirs_exist_ok=True)
+        return output_dir
+
+    provider.mkdir()
+    (provider / "LATEST.json").write_text(json.dumps({"checkpoint": None}))
+    monkeypatch.setitem(sys.modules, "kagglehub", types.SimpleNamespace(
+        dataset_upload=dataset_upload,
+        dataset_download=dataset_download,
+    ))
+    kaggle_manager = DurableCheckpointManager(
+        tmp_path / "kaggle_local",
+        KaggleDatasetRemoteBackend("owner/checkpoints", tmp_path / "kaggle_cache"),
+    )
+    kaggle_manager.save_and_sync(
+        step=2,
+        spmd=True,
+        model=model,
+        optimizer=optimizer,
+        exact_tokens=16,
+        config=config,
+        identity=identity,
+        data_cursor={"offset": 2},
+    )
+    kaggle_restored = KaggleDatasetRemoteBackend(
+        "owner/checkpoints", tmp_path / "kaggle_restore"
+    ).latest_path()
+    assert kaggle_restored is not None
+    assert (kaggle_restored / "dcp/shards.pt").is_file()
+    assert verify_checkpoint(kaggle_restored)["format"] == "spmd_dcp_v1"
 
 
 def test_remote_failure_keeps_previous_verified_checkpoint(tmp_path):

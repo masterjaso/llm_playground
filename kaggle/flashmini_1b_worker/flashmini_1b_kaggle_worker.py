@@ -15,7 +15,9 @@ import os
 import platform
 import shutil
 import sys
+import tempfile
 import time
+import traceback
 from pathlib import Path
 
 
@@ -56,6 +58,7 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
     )
     from flashmini.models import FlashMiniModel
     from flashmini.optim import build_optimizer
+    from flashmini.tpu_backend import TPUBackend, TPUBackendConfig
 
     config = FlashMiniConfig(
         architecture_version=3,
@@ -89,16 +92,29 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
     torch.manual_seed(17)
     use_xla = bool(topology.get("available"))
     if use_xla:
-        import torch_xla.core.xla_model as xm
-        device = xm.xla_device()
+        world_size = int(topology.get("world_size") or 0)
+        if world_size < 1:
+            raise RuntimeError("TPU smoke found XLA but no visible SPMD devices")
+        backend = TPUBackend(TPUBackendConfig(
+            world_size=world_size,
+            sequence_length=config.max_seq_len,
+        ))
+        backend.initialize()
+        device = backend.device
+        model = backend.shard_model(FlashMiniModel(config))
+        batch_size = max(8, world_size)
     else:
         if not allow_local_cpu:
             raise RuntimeError("reduced smoke requires XLA unless --allow-local-cpu is set")
+        backend = None
         device = torch.device("cpu")
-    model = FlashMiniModel(config).to(device)
+        model = FlashMiniModel(config).to(device)
+        batch_size = 2
     optimizer = build_optimizer(model, lr=1e-3)
-    input_ids = torch.randint(0, config.vocab_size, (2, config.max_seq_len), device=device)
+    input_ids = torch.randint(0, config.vocab_size, (batch_size, config.max_seq_len), device=device)
     labels = torch.roll(input_ids, -1, dims=1)
+    if backend is not None:
+        input_ids, labels = backend.shard_batch(input_ids, labels)
     losses: list[float] = []
     for _ in range(2):
         optimizer.zero_grad(set_to_none=True)
@@ -115,9 +131,9 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
             finite_grads = finite_grads and bool(torch.isfinite(gradient.detach()).all().item())
         if not finite_grads:
             raise FloatingPointError("reduced smoke produced a non-finite gradient")
-        if use_xla:
-            xm.optimizer_step(optimizer, barrier=True)
-            xm.mark_step()
+        if backend is not None:
+            backend.optimizer_step(optimizer)
+            backend.mark_step()
         else:
             optimizer.step()
         losses.append(float(loss.detach().float().item()))
@@ -129,9 +145,39 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
         ]).mean()
     elif not isinstance(aux_value, torch.Tensor):
         aux_value = torch.as_tensor(aux_value, device=device)
+    checkpoint_smoke = None
+    if backend is not None:
+        from flashmini.production import model_config_sha256
+        from flashmini.production_checkpoint import load_spmd_checkpoint, save_spmd_checkpoint
+
+        backend.initialize_checkpoint_runtime()
+        identity = {"model_config_sha256": model_config_sha256(config), "smoke": "spmd-fsdp"}
+        with tempfile.TemporaryDirectory(prefix="flashmini-spmd-smoke-") as temporary:
+            checkpoint_dir = Path(temporary) / "checkpoint_step_2"
+            saved = save_spmd_checkpoint(
+                checkpoint_dir,
+                model=model,
+                optimizer=optimizer,
+                step=2,
+                exact_tokens=batch_size * config.max_seq_len * 2,
+                config=config,
+                identity=identity,
+                data_cursor={"smoke": True},
+            )
+            loaded = load_spmd_checkpoint(
+                checkpoint_dir,
+                model=model,
+                optimizer=optimizer,
+                expected_identity=identity,
+            )
+            checkpoint_smoke = {
+                "status": "SMOKE_READY",
+                "checkpoint_sha256": saved["checkpoint_sha256"],
+                "loaded_step": loaded["step"],
+            }
     return {
         "sequence_length": config.max_seq_len,
-        "batch_size": 2,
+        "batch_size": batch_size,
         "losses": losses,
         "loss_finite": True,
         "router_aux_loss": float(aux_value.detach().float().mean().item()),
@@ -139,6 +185,8 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
         "ple_enabled": config.use_ple,
         "optimizer_updates": 2,
         "device": str(device),
+        "spmd_fsdp": "SMOKE_READY" if backend is not None else "NOT_RUN_CPU_ONLY",
+        "checkpoint": checkpoint_smoke,
     }
 
 
@@ -207,6 +255,7 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
         DurableCheckpointManager,
         FilesystemRemoteBackend,
         KaggleDatasetRemoteBackend,
+        load_spmd_checkpoint,
         verify_checkpoint,
     )
     from flashmini.production_metrics import MetricsLedger, reconcile_metrics_history
@@ -266,6 +315,7 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
         )
     )
     backend.initialize(cache_identity=identity)
+    backend.initialize_checkpoint_runtime()
     model = backend.shard_model(FlashMiniModel(config))
     optimizer = build_optimizer(model, lr=float(os.environ.get("FLASHMINI_LR", "0.0003")))
     steps_per_trajectory = max(1, int(manifest["trajectory"]["total_training_tokens"]) //
@@ -286,9 +336,14 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
     initial_step, initial_tokens = 0, 0
     if latest is not None:
         checkpoint_manifest = verify_checkpoint(latest, expected_identity=identity)
-        payload = torch.load(Path(latest) / "state.pt", map_location="cpu", weights_only=False)
-        model.load_state_dict(payload["model_state_dict"])
-        optimizer.load_state_dict(payload["optimizer_state_dict"])
+        if checkpoint_manifest.get("format") != "spmd_dcp_v1":
+            raise RuntimeError(
+                "the latest checkpoint uses the legacy single-file layout; "
+                "SPMD training requires a distributed checkpoint"
+            )
+        payload = load_spmd_checkpoint(
+            latest, model=model, optimizer=optimizer, expected_identity=identity
+        )
         if payload.get("scheduler_state"):
             scheduler.load_state_dict(payload["scheduler_state"])
         stream.restore(payload["data_cursor"])
@@ -318,6 +373,7 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
         threshold = row.get("checkpoint_threshold_tokens")
         result = manager.save_and_sync(
             step=int(row["step"]),
+            spmd=backend.spmd,
             model=model,
             optimizer=optimizer,
             exact_tokens=int(row["exact_tokens"]),
@@ -412,10 +468,20 @@ def main(argv: list[str] | None = None) -> int:
     status = StatusLogger(run_dir, run_id=manifest["run_id"],
                           heartbeat_interval=float(os.environ.get("FLASHMINI_HEARTBEAT_SECONDS", "60")))
     status.start()
+    # Discover after import so SPMD/PJRT chip counts are visible before the gate.
+    initial_topology = discover_topology()
     status.update(phase="xla_compile", event="worker_start", global_exact_tokens=0,
-                  topology=discover_topology(), backend="pytorch_xla")
+                  topology=initial_topology, backend="pytorch_xla")
     try:
-        topology = validate_topology(allow_local_cpu=args.allow_local_cpu or args.smoke)
+        # Smoke may run on a single visible device when Kaggle exposes chips
+        # slowly; official training still requires the full 8-chip topology.
+        if args.smoke and int(initial_topology.get("world_size") or 0) < 8:
+            topology = validate_topology(
+                expected_world_size=max(1, int(initial_topology.get("world_size") or 0)),
+                allow_local_cpu=args.allow_local_cpu or args.smoke,
+            )
+        else:
+            topology = validate_topology(allow_local_cpu=args.allow_local_cpu or args.smoke)
         identity = {
             "git_commit": manifest.get("git_commit"),
             "source_fingerprint": manifest.get("source_fingerprint"),
@@ -449,9 +515,16 @@ def main(argv: list[str] | None = None) -> int:
         # per-chip memory contract, so it must never be launched accidentally.
         if not args.smoke:
             try:
-                import torch_xla.distributed.fsdp  # noqa: F401
+                from importlib import import_module
+
+                import_module("torch.distributed.checkpoint")
+                import_module("torch_xla.experimental.distributed_checkpoint")
+                import_module("torch_xla.experimental.spmd_fully_sharded_data_parallel")
             except ImportError as exc:
-                raise RuntimeError("PyTorch/XLA FSDP is unavailable; refusing unsharded 1B launch") from exc
+                raise RuntimeError(
+                    "PyTorch/XLA SPMD FSDP and distributed checkpoint support are "
+                    "required; refusing unsharded 1B launch"
+                ) from exc
         smoke = _run_reduced_smoke(topology=topology,
                                    allow_local_cpu=args.allow_local_cpu or args.smoke) if args.smoke else None
         if args.smoke:
@@ -470,11 +543,15 @@ def main(argv: list[str] | None = None) -> int:
                       global_exact_tokens=result.get("training", {}).get("exact_tokens", 0))
         return 0
     except Exception as exc:  # noqa: BLE001 - convert worker failure to manifest
+        error_traceback = traceback.format_exc()
         result = {"status": "BLOCKED_" + type(exc).__name__.upper(), "error": str(exc),
+                  "traceback": error_traceback,
                   "run_id": manifest.get("run_id"), "session_id": status.session_id}
         atomic_write_json(run_dir / "result_manifest.json", result)
-        status.update(phase="failed", event="worker_failed", error=str(exc))
-        print(f"FLASHMINI_WORKER_ERROR {exc}", file=sys.stderr, flush=True)
+        status.update(phase="failed", event="worker_failed", error=str(exc),
+                      traceback=error_traceback)
+        print(f"FLASHMINI_WORKER_ERROR {exc}\n{error_traceback}",
+              file=sys.stderr, flush=True)
         return 2
     finally:
         status.stop()

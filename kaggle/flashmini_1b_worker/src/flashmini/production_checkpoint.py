@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import torch
 
+from .durability import fsync_directory
 from .observability import atomic_write_json
 from .production import CHECKPOINT_SCHEMA_VERSION, model_config_sha256
 
@@ -25,13 +26,32 @@ def sha256_file(path: Path | str) -> str:
     return digest.hexdigest()
 
 
+def _tree_file_manifest(root: Path | str) -> dict[str, dict[str, int | str]]:
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"checkpoint payload directory is missing: {root}")
+    files: dict[str, dict[str, int | str]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"checkpoint payload contains a symlink: {path}")
+        if path.is_file():
+            relative = path.relative_to(root).as_posix()
+            files[relative] = {"sha256": sha256_file(path), "bytes": path.stat().st_size}
+    if not files:
+        raise ValueError(f"checkpoint payload directory is empty: {root}")
+    return files
+
+
+def _copy_tree_verified(source: Path, destination: Path) -> None:
+    shutil.copytree(source, destination)
+    if _tree_file_manifest(source) != _tree_file_manifest(destination):
+        shutil.rmtree(destination, ignore_errors=True)
+        raise OSError(f"directory copy checksum mismatch: {source} -> {destination}")
+
+
 def _fsync_directory(path: Path) -> None:
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        fsync_directory(path)
     except OSError:
         pass
 
@@ -95,7 +115,7 @@ def save_full_checkpoint(
             "identity": dict(identity), "extra": dict(extra or {}),
         }
         torch.save(payload, payload_path)
-        with payload_path.open("rb") as handle:
+        with payload_path.open("r+b") as handle:
             os.fsync(handle.fileno())
         loaded = torch.load(payload_path, map_location="cpu", weights_only=False)
         required = {"model_state_dict", "data_cursor", "identity", "step", "exact_tokens",
@@ -134,20 +154,173 @@ def save_full_checkpoint(
         raise
 
 
+def save_spmd_checkpoint(
+    destination: Path | str,
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    exact_tokens: int,
+    config: Any,
+    identity: dict[str, Any],
+    data_cursor: dict[str, Any],
+    scheduler_state: dict[str, Any] | None = None,
+    rng_state: dict[str, Any] | None = None,
+    metrics_state: dict[str, Any] | None = None,
+    session_lineage: dict[str, Any] | None = None,
+    parent_checkpoint_sha256: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write SPMD shards through PyTorch/XLA's distributed checkpoint planner."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if int(step) < 0 or int(exact_tokens) < 0:
+        raise ValueError("checkpoint counters must be non-negative")
+    if model_config_sha256(config) != identity.get("model_config_sha256"):
+        raise ValueError("checkpoint identity does not match model config")
+    candidate = Path(tempfile.mkdtemp(prefix=f".{destination.name}.candidate-", dir=destination.parent))
+    payload_dir = candidate / "dcp"
+    payload_dir.mkdir()
+    trainer_state_path = candidate / "trainer.pt"
+    try:
+        try:
+            import torch.distributed.checkpoint as dist_cp
+            import torch_xla.experimental.distributed_checkpoint as xla_dcp
+        except ImportError as exc:
+            raise RuntimeError("SPMD distributed checkpoint support is unavailable") from exc
+        state_dict = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+        dist_cp.save(
+            state_dict=state_dict,
+            storage_writer=dist_cp.FileSystemWriter(str(payload_dir)),
+            planner=xla_dcp.SPMDSavePlanner(),
+        )
+        trainer_state = {
+            "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "step": int(step),
+            "exact_tokens": int(exact_tokens),
+            "scheduler_state": scheduler_state,
+            "rng_state": rng_state,
+            "data_cursor": dict(data_cursor),
+            "metrics_state": metrics_state,
+            "session_lineage": session_lineage,
+            "identity": dict(identity),
+            "extra": dict(extra or {}),
+        }
+        torch.save(trainer_state, trainer_state_path)
+        with trainer_state_path.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        payload_files = _tree_file_manifest(payload_dir)
+        manifest = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "format": "spmd_dcp_v1",
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "step": int(step),
+            "exact_tokens": int(exact_tokens),
+            "payload_directory": "dcp",
+            "payload_files": payload_files,
+            "payload_bytes": sum(int(value["bytes"]) for value in payload_files.values()),
+            "trainer_state": "trainer.pt",
+            "trainer_state_sha256": sha256_file(trainer_state_path),
+            "identity": dict(identity),
+            "data_cursor": dict(data_cursor),
+            "parent_checkpoint_sha256": parent_checkpoint_sha256,
+            "session_lineage": dict(session_lineage or {}),
+            "extra": dict(extra or {}),
+        }
+        manifest["checkpoint_sha256"] = checkpoint_identity(manifest)
+        manifest_path = candidate / "manifest.json"
+        atomic_write_json(manifest_path, manifest)
+        _fsync_directory(candidate)
+        verify_checkpoint(candidate)
+        os.replace(candidate, destination)
+        _fsync_directory(destination.parent)
+        return manifest
+    except Exception:
+        shutil.rmtree(candidate, ignore_errors=True)
+        raise
+
+
+def load_spmd_checkpoint(
+    path: Path | str,
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    expected_identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Restore XLA shards into a model that has already been wrapped and placed."""
+    path = Path(path)
+    manifest = verify_checkpoint(path, expected_identity=expected_identity)
+    if manifest.get("format") != "spmd_dcp_v1":
+        raise ValueError("checkpoint is not in the SPMD distributed checkpoint format")
+    try:
+        import torch.distributed.checkpoint as dist_cp
+        import torch_xla.experimental.distributed_checkpoint as xla_dcp
+    except ImportError as exc:
+        raise RuntimeError("SPMD distributed checkpoint support is unavailable") from exc
+
+    optimizer_items = getattr(optimizer, "optimizers", [optimizer])
+    if any(not getattr(item, "state", {}) for item in optimizer_items):
+        prime_optimizer = getattr(xla_dcp, "prime_optimizer", None)
+        if not callable(prime_optimizer):
+            raise RuntimeError("SPMD checkpoint restore requires optimizer priming support")
+        for item in optimizer_items:
+            if not getattr(item, "state", {}):
+                prime_optimizer(item)
+    state_dict = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+    dist_cp.load(
+        state_dict=state_dict,
+        storage_reader=dist_cp.FileSystemReader(str(path / manifest["payload_directory"])),
+        planner=xla_dcp.SPMDLoadPlanner(),
+    )
+    model.load_state_dict(state_dict["model"])
+    optimizer.load_state_dict(state_dict["optimizer"])
+    trainer_state = torch.load(path / manifest["trainer_state"], map_location="cpu", weights_only=False)
+    if trainer_state.get("identity") != manifest.get("identity"):
+        raise ValueError("SPMD checkpoint trainer state and manifest identities disagree")
+    if trainer_state.get("step") != manifest.get("step") or trainer_state.get("exact_tokens") != manifest.get("exact_tokens"):
+        raise ValueError("SPMD checkpoint trainer state and manifest counters disagree")
+    return trainer_state
+
+
 def verify_checkpoint(path: Path | str, *, expected_identity: dict[str, Any] | None = None) -> dict[str, Any]:
     path = Path(path)
-    manifest_path, payload_path = path / "manifest.json", path / "state.pt"
-    if not manifest_path.is_file() or not payload_path.is_file():
+    manifest_path = path / "manifest.json"
+    if not manifest_path.is_file():
         raise FileNotFoundError(f"incomplete checkpoint: {path}")
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("checkpoint schema version mismatch")
-    if manifest.get("payload_sha256") != sha256_file(payload_path):
-        raise ValueError("checkpoint payload checksum mismatch")
     recorded_identity = manifest.get("checkpoint_sha256")
     canonical_manifest = {key: value for key, value in manifest.items() if key != "checkpoint_sha256"}
     if recorded_identity and recorded_identity != checkpoint_identity(canonical_manifest):
         raise ValueError("checkpoint manifest checksum mismatch")
+    if manifest.get("format") == "spmd_dcp_v1":
+        payload_dir = path / str(manifest.get("payload_directory", ""))
+        trainer_state_path = path / str(manifest.get("trainer_state", ""))
+        if not payload_dir.is_dir() or not trainer_state_path.is_file():
+            raise FileNotFoundError(f"incomplete SPMD checkpoint: {path}")
+        if manifest.get("payload_files") != _tree_file_manifest(payload_dir):
+            raise ValueError("SPMD checkpoint shard checksum mismatch")
+        if manifest.get("trainer_state_sha256") != sha256_file(trainer_state_path):
+            raise ValueError("SPMD checkpoint trainer-state checksum mismatch")
+        trainer_state = torch.load(trainer_state_path, map_location="cpu", weights_only=False)
+        for key in ("step", "exact_tokens", "data_cursor", "identity", "checkpoint_schema_version"):
+            if key not in trainer_state:
+                raise ValueError(f"SPMD checkpoint trainer state missing {key}")
+        if trainer_state.get("step") != manifest.get("step") or trainer_state.get("exact_tokens") != manifest.get("exact_tokens"):
+            raise ValueError("SPMD checkpoint trainer state and manifest counters disagree")
+        if trainer_state.get("identity") != manifest.get("identity"):
+            raise ValueError("SPMD checkpoint trainer state and manifest identities disagree")
+        if expected_identity:
+            for key, value in expected_identity.items():
+                if manifest.get("identity", {}).get(key) != value:
+                    raise ValueError(f"checkpoint identity mismatch for {key}")
+        return manifest
+    payload_path = path / "state.pt"
+    if not payload_path.is_file():
+        raise FileNotFoundError(f"incomplete checkpoint: {path}")
+    if manifest.get("payload_sha256") != sha256_file(payload_path):
+        raise ValueError("checkpoint payload checksum mismatch")
     if expected_identity:
         for key, value in expected_identity.items():
             if manifest.get("identity", {}).get(key) != value:
@@ -190,6 +363,8 @@ class FilesystemRemoteBackend:
             for source in local_checkpoint.iterdir():
                 if source.is_file():
                     _copy_verified(source, temporary / source.name)
+                elif source.is_dir():
+                    _copy_tree_verified(source, temporary / source.name)
             os.replace(temporary, target)
             _fsync_directory(self.root)
             self.verify(target, manifest)
@@ -285,6 +460,8 @@ class KaggleDatasetRemoteBackend:
             for source in checkpoint.iterdir():
                 if source.is_file():
                     _copy_verified(source, target / source.name)
+                elif source.is_dir():
+                    _copy_tree_verified(source, target / source.name)
             atomic_write_json(stage / "LATEST.json", {
                 "checkpoint": name,
                 "checkpoint_sha256": manifest["checkpoint_sha256"],
@@ -423,10 +600,11 @@ class DurableCheckpointManager:
         candidates = sorted(self.local_root.glob("checkpoint_step_*"), key=lambda p: p.name)
         return candidates[-1] if candidates else None
 
-    def save_and_sync(self, *, step: int, **kwargs: Any) -> dict[str, Any]:
+    def save_and_sync(self, *, step: int, spmd: bool = False, **kwargs: Any) -> dict[str, Any]:
         destination = self.local_root / f"checkpoint_step_{int(step)}"
         previous_local = self.latest_local()
-        manifest = save_full_checkpoint(destination, step=step, **kwargs)
+        save = save_spmd_checkpoint if spmd else save_full_checkpoint
+        manifest = save(destination, step=step, **kwargs)
         verify_checkpoint(destination)
         remote_result = None
         previous_remote = None
@@ -448,6 +626,6 @@ class DurableCheckpointManager:
 
 __all__ = [
     "DurableCheckpointManager", "FilesystemRemoteBackend", "KaggleDatasetRemoteBackend",
-    "RemoteCheckpointBackend",
-    "checkpoint_identity", "save_full_checkpoint", "sha256_file", "verify_checkpoint",
+    "RemoteCheckpointBackend", "checkpoint_identity", "load_spmd_checkpoint",
+    "save_full_checkpoint", "save_spmd_checkpoint", "sha256_file", "verify_checkpoint",
 ]

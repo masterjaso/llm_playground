@@ -96,6 +96,7 @@ def train_xla(
         labels = torch.as_tensor(label_array, dtype=torch.long, device=device)
         static_shape_guard(input_ids, labels, sequence_length=config.sequence_length,
                            batch_size=config.batch_size)
+        input_ids, labels = backend.shard_batch(input_ids, labels)
         optimizer.zero_grad(set_to_none=True)
         step_started = time.monotonic()
         out = model(input_ids, labels=labels)

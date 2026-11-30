@@ -230,18 +230,18 @@ class PLEV3(nn.Module):
             return F.pad(token_ids[:, :-shift], (shift, 0), value=0)
         batch_size, seq_len = token_ids.shape
         positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
-        eos_positions = torch.where(token_ids == self.eos_id, positions, -1)
-        previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
-        previous_eos = torch.cat(
-            [eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]],
-            dim=1,
+        # Segment IDs count EOS markers strictly before each position. This
+        # avoids cummax, whose max-and-index lowering fails under PyTorch/XLA
+        # 2.8 even when only the values result is used.
+        segment_ids = F.pad(
+            (token_ids[:, :-1] == self.eos_id).to(torch.long).cumsum(dim=1),
+            (1, 0),
         )
-        segment_start = previous_eos + 1
-        position_in_segment = positions.unsqueeze(0) - segment_start
         source_positions = positions - shift
         gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
         shifted = token_ids.gather(dim=1, index=gather_positions)
-        valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
+        source_segment_ids = segment_ids.gather(dim=1, index=gather_positions)
+        valid = (source_segment_ids == segment_ids) & (source_positions.unsqueeze(0) >= 0)
         return torch.where(valid, shifted, token_ids.new_full((), self.eos_id))
 
     def _ngram_keys(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -298,30 +298,35 @@ class PLEV3(nn.Module):
 
         if values.shape[1] == 0:
             return values
-        channels, steps = values.shape[-1], values.shape[1]
+        batch_size, steps, channels = values.shape
         dilation = int(self.conv_dilation)
         kernel = int(self.conv_kernel_size)
-        receptive = dilation * (kernel - 1) + 1
-        # (B, C, T, K), oldest tap first, exactly matching left-padded Conv1d.
-        padded = F.pad(values.transpose(1, 2), (receptive - 1, 0))
-        windows = padded.unfold(2, receptive, 1)[..., ::dilation]
-        if self.eos_id is None:
-            valid = torch.ones((values.shape[0], 1, steps, kernel), device=values.device, dtype=values.dtype)
-        else:
+        segment_ids = None
+        if self.eos_id is not None:
             # An EOS token belongs to the segment it terminates; only the
-            # following position starts the next segment.
-            eos_before = (input_ids[:, :-1] == self.eos_id).to(torch.long).cumsum(dim=1)
-            segment_ids = F.pad(eos_before, (1, 0))
-            segment_padded = F.pad(segment_ids.unsqueeze(1).to(values.dtype), (receptive - 1, 0))
-            segment_windows = segment_padded.unfold(2, receptive, 1)[..., ::dilation]
-            current = segment_ids[:, None, :, None].to(values.dtype)
-            valid = (segment_windows == current).to(values.dtype)
-            # Negative padded positions are intentionally invalid, even when
-            # the segment id happens to match the first token.
-            positions = torch.arange(steps, device=values.device)
-            tap_positions = positions[:, None] - dilation * (kernel - 1 - torch.arange(kernel, device=values.device)[None, :])
-            valid = valid * (tap_positions[None, None, :, :] >= 0).to(values.dtype)
-        filtered = (windows * valid * self.conv1d.weight[:, 0, :].view(1, channels, 1, kernel)).sum(dim=-1)
+            # following position starts the next segment. Subtracting the
+            # current EOS flag avoids slicing an SPMD XLAShardedTensor, which
+            # triggers PyTorch 2.8 functionalization on the TPU path.
+            eos_flags = (input_ids == self.eos_id).to(torch.long)
+            segment_ids = eos_flags.cumsum(dim=1) - eos_flags
+        positions = torch.arange(steps, device=values.device)
+        channel_first = values.transpose(1, 2)
+        filtered = None
+        # ``unfold`` creates a view, which PyTorch/XLA SPMD does not support.
+        # Build each fixed lag as a rolled tensor and mask its wrapped prefix.
+        for tap in range(kernel):
+            lag = dilation * (kernel - 1 - tap)
+            shifted_values = torch.roll(channel_first, shifts=lag, dims=2) if lag else channel_first
+            in_range = positions >= lag
+            if segment_ids is None:
+                valid = in_range.unsqueeze(0).expand(batch_size, -1)
+            else:
+                shifted_segments = torch.roll(segment_ids, shifts=lag, dims=1) if lag else segment_ids
+                valid = (shifted_segments == segment_ids) & in_range.unsqueeze(0)
+            contribution = shifted_values * valid.unsqueeze(1).to(values.dtype)
+            contribution = contribution * self.conv1d.weight[:, 0, tap].view(1, channels, 1)
+            filtered = contribution if filtered is None else filtered + contribution
+        assert filtered is not None
         return F.silu(filtered.transpose(1, 2))
 
     def forward(

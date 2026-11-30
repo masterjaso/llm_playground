@@ -54,6 +54,28 @@ def topk_router(
     return indices, weights, logits, aux_loss, aux_stats
 
 
+def _dense_xla_dispatch(
+    flat: torch.Tensor,
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    experts: nn.ModuleList,
+) -> torch.Tensor:
+    """Run static-shape expert dispatch for XLA SPMD.
+
+    XLA SPMD cannot use data-dependent Python slice lengths inside the model
+    forward. Evaluating each expert over the fixed token shape and masking its
+    gate weights keeps routing exact and avoids a host synchronization in the
+    compiled forward. The ordinary sparse path remains in use on CPU/CUDA.
+    """
+    out = torch.zeros_like(flat)
+    for expert_id, expert in enumerate(experts):
+        route_weight = (weights * (indices == expert_id).to(weights.dtype)).sum(dim=-1)
+        expert_out = expert(flat)
+        contribution = expert_out * route_weight.unsqueeze(-1)
+        out = out + contribution.to(out.dtype)
+    return out
+
+
 class MoE(nn.Module):
     """Token-choice MoE with shared expert."""
 
@@ -93,43 +115,30 @@ class MoE(nn.Module):
             flat, self.router, self.config.num_experts, self.config.top_k
         )
 
-        out = torch.zeros_like(flat)
-        # Dispatch tokens to experts.
-        #
-        # `mask.any()` + `mask.nonzero()` forced two host round-trips per expert
-        # per layer (32 device synchronizations per MoE layer per microbatch),
-        # which made the training step CPU-bound rather than GPU-bound.  The
-        # stable-argsort form below needs exactly one small host transfer (the
-        # per-expert counts) per layer, because the per-expert slice bounds must
-        # exist as host integers to size the expert calls.
-        #
-        # The math is unchanged: a stable argsort of the flattened (token, slot)
-        # index visits pairs in the same (token, slot) lexicographic order as
-        # `mask.nonzero()`, so `index_add_` accumulates each expert's
-        # contributions in the identical order and the result is bit-identical.
-        num_experts = self.config.num_experts
-        top_k = self.config.top_k
-        flat_indices = indices.reshape(-1)
-        order = torch.argsort(flat_indices, stable=True)
-        sorted_indices = flat_indices[order]
-        boundaries = torch.searchsorted(
-            sorted_indices,
-            torch.arange(num_experts + 1, device=x.device, dtype=flat_indices.dtype),
-        )
-        counts = (boundaries[1:] - boundaries[:-1]).tolist()
-        start = 0
-        for e, count in enumerate(counts):
-            if count == 0:
-                continue
-            rows = order[start:start + count]
-            start += count
-            token_ids = torch.div(rows, top_k, rounding_mode="floor")
-            slot = rows - token_ids * top_k
-            expert_out = self.experts[e](flat[token_ids])
-            # The router keeps probabilities in float32; BF16-loaded backbones
-            # require the weighted contribution to match the dispatch buffer.
-            contribution = expert_out * weights[token_ids, slot].unsqueeze(-1)
-            out.index_add_(0, token_ids, contribution.to(out.dtype))
+        if flat.device.type == "xla":
+            # SPMD requires static-shape execution. Masking gates preserves the
+            # same top-k mixture without converting routing counts to Python.
+            out = _dense_xla_dispatch(flat, indices, weights, self.experts)
+        else:
+            out = torch.zeros_like(flat)
+            num_experts = self.config.num_experts
+            top_k = self.config.top_k
+            flat_indices = indices.reshape(-1)
+            order = torch.argsort(flat_indices, stable=True)
+            counts = [int(count) for count in aux_stats["exp_counts"].detach().cpu().tolist()]
+            start = 0
+            for e, count in enumerate(counts):
+                if count == 0:
+                    continue
+                rows = order[start:start + count]
+                start += count
+                token_ids = torch.div(rows, top_k, rounding_mode="floor")
+                slot = rows - token_ids * top_k
+                expert_out = self.experts[e](flat[token_ids])
+                # The router keeps probabilities in float32; BF16-loaded
+                # backbones require the contribution to match dispatch dtype.
+                contribution = expert_out * weights[token_ids, slot].unsqueeze(-1)
+                out.index_add_(0, token_ids, contribution.to(out.dtype))
 
         # Shared experts
         for se in self.shared_experts:
