@@ -37,6 +37,13 @@ from flashmini.production_metrics import MetricsLedger
 from flashmini.tpu_backend import SessionBudget
 
 
+def test_build_optimizer_applies_and_records_production_betas():
+    optimizer = build_optimizer(torch.nn.Linear(2, 2), lr=1e-3, betas=(0.9, 0.95))
+    assert optimizer.defaults["betas"] == (0.9, 0.95)
+    assert optimizer._flashmini_recipe["betas"] == [0.9, 0.95]
+    assert optimizer.defaults["capturable"] is False
+
+
 def test_frozen_one_b_config_and_report():
     config = load_production_config()
     report = parameter_report(config)

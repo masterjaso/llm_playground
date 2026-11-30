@@ -317,7 +317,11 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
     backend.initialize(cache_identity=identity)
     backend.initialize_checkpoint_runtime()
     model = backend.shard_model(FlashMiniModel(config))
-    optimizer = build_optimizer(model, lr=float(os.environ.get("FLASHMINI_LR", "0.0003")))
+    optimizer = build_optimizer(
+        model,
+        lr=float(os.environ.get("FLASHMINI_LR", "0.0003")),
+        betas=tuple(float(value) for value in manifest["optimizer_policy"]["betas"]),
+    )
     steps_per_trajectory = max(1, int(manifest["trajectory"]["total_training_tokens"]) //
                                (int(os.environ.get("FLASHMINI_BATCH_SIZE", "8")) *
                                 int(manifest["data_view"]["sequence_length"])))

@@ -36,7 +36,12 @@ class _OptimizerPair:
         self.param_groups = [group for opt in self.optimizers for group in opt.param_groups]
 
 
-def build_optimizer(model: nn.Module, lr: float, ple_lr_multiplier: float = 1.0):
+def build_optimizer(
+    model: nn.Module,
+    lr: float,
+    ple_lr_multiplier: float = 1.0,
+    betas: tuple[float, float] = (0.9, 0.999),
+):
     """SparseAdam updates touched rows without weight decay; moments stay by the table.
 
     SparseAdam moments are dense CPU arrays for CPU tables. This saves GPU memory,
@@ -61,12 +66,16 @@ def build_optimizer(model: nn.Module, lr: float, ple_lr_multiplier: float = 1.0)
                                          (no_decay, lr, 0.0, "norms_and_gates"),
                                          (dense_tables, lr * ple_lr_multiplier, 0.0, "ple_table")]
               if ps]
-    dense = torch.optim.AdamW(groups, lr=lr)
+    # PyTorch's default AdamW keeps its scalar `step` on CPU. The XLA SPMD
+    # checkpoint planner expects every optimizer tensor to be an XLA tensor,
+    # so keep that counter on the parameter device for TPU runs.
+    capturable = any(parameter.device.type == "xla" for group in groups for parameter in group["params"])
+    dense = torch.optim.AdamW(groups, lr=lr, betas=betas, capturable=capturable)
     recipe = {"dense_family": "AdamW", "table_family": "SparseAdam" if getattr(
         getattr(model, "config", None), "ple", None) is not None and model.config.ple.sparse else "AdamW",
         "base_lr": lr, "ple_lr_multiplier": ple_lr_multiplier,
         "dense_weight_decay": 0.1, "table_weight_decay": 0.0,
-        "betas": [0.9, 0.999], "eps": 1e-8}
+        "betas": list(betas), "eps": 1e-8, "capturable": capturable}
     if not sparse:
         dense._flashmini_recipe = recipe
         return dense

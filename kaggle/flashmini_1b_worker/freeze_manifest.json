@@ -66,7 +66,7 @@
   },
   "architecture_version": 3,
   "checkpoint_schema_version": 1,
-  "created_at_utc": "2026-11-30T03:00:28Z",
+  "created_at_utc": "2026-11-30T03:14:09Z",
   "data_view": {
     "blocked_sources": [],
     "bounded_host_cache": true,
@@ -301,7 +301,7 @@
     },
     "view_id": "flashmini-1b-virtual-foundation-v1"
   },
-  "git_commit": "cd65dd0c95ba6750e1e69f1e102085382f46e95b",
+  "git_commit": "14b3fa206404e8caabe967350f799172e9f0e949",
   "model_config_sha256": "911dc3d802bff39beb1539f8ae2acef718cc7df1de1ba348bbcc780fc837a05c",
   "optimizer_policy": {
     "betas": [
@@ -309,6 +309,7 @@
       0.95
     ],
     "bf16": true,
+    "capturable": true,
     "eps": 1e-08,
     "family": "AdamW",
     "updates_per_logical_batch": 1,
@@ -362,7 +363,7 @@
     "world_size": 8
   },
   "schema_version": 1,
-  "source_fingerprint": "df7323c966c8cdfbed24480acc2f51ea4d821eef6aa3cd3a30f23ab54a3b561e",
+  "source_fingerprint": "da96444a512764c204f1a20682b59d298f732aa018e11757861865859ae5a083",
   "state": "INFRASTRUCTURE_READY",
   "tokenizer": {
     "eos_token_id": 50256,

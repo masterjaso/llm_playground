@@ -335,6 +335,7 @@ def freeze_manifest(
             "betas": [0.9, 0.95],
             "eps": 1e-8,
             "weight_decay": 0.1,
+            "capturable": True,
             "bf16": True,
             "updates_per_logical_batch": 1,
         },
