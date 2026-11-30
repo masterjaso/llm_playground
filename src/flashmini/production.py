@@ -46,6 +46,7 @@ DEFAULT_SEQUENCE_LENGTH = 2048
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "configs/flashmini/flashmini_1b_v1.yaml"
+DEFAULT_LOOP40_CONFIG = REPO_ROOT / "configs/flashmini/flashmini_1b_loop40_v1.yaml"
 DEFAULT_RECIPE = REPO_ROOT / "training_data/recipes/flashmini_1b_full_v1.yaml"
 DEFAULT_FOUNDATION_RECIPE = REPO_ROOT / "training_data/recipes/flashmini_1b_foundation_v1.yaml"
 DEFAULT_TOKENIZER = REPO_ROOT / "training_data/tokenizer/production.yaml"
@@ -79,6 +80,7 @@ def source_fingerprint(repo_root: Path = REPO_ROOT) -> str:
             paths.extend(path for path in directory.rglob("*.py") if path.is_file())
     paths.extend([
         root / "configs/flashmini/flashmini_1b_v1.yaml",
+        root / "configs/flashmini/flashmini_1b_loop40_v1.yaml",
         root / "training_data/tokenizer/production.yaml",
         root / "training_data/registry/sources.yaml",
         root / "training_data/registry/source_snapshot.lock.json",
@@ -175,7 +177,21 @@ def parameter_report(config: FlashMiniConfig, model: torch.nn.Module | None = No
         elif ".moe.shared_experts." in name or ".moe.router." in name:
             active_moe += int(parameter.numel())
     report = {
+        "architecture_visits": int(
+            config.num_layers + (config.loop_middle_passes - 1)
+            * (int(config.loop_middle_end) - int(config.loop_middle_start) + 1)
+            if config.loop_enabled else config.num_layers
+        ),
         "total_learned_parameters": int(counts.total),
+        "unique_learned_parameters_including_gates": int(counts.total),
+        "loop_gate_parameters": int(config.loop_gate_parameter_count),
+        "base_parameters_before_loop_gates": int(counts.total - config.loop_gate_parameter_count),
+        "middle_loop_passes": int(config.loop_middle_passes),
+        "middle_loop_one_based_layers": (
+            [int(config.loop_middle_start), int(config.loop_middle_end)]
+            if config.loop_enabled else None
+        ),
+        "middle_loop_weights_shared": bool(config.loop_enabled),
         "core_parameters": int(counts.core),
         "embedding_head_parameters": int(counts.embedding_head),
         "active_parameters_per_token": int(counts.active_per_token),
@@ -308,6 +324,12 @@ def freeze_manifest(
         "schema_version": 1,
         "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
         "run_id": run_id,
+        "run_variant": "loop40_shared_middle" if config.loop_enabled else "baseline20",
+        "architecture_visits": int(
+            config.num_layers + (config.loop_middle_passes - 1)
+            * (int(config.loop_middle_end) - int(config.loop_middle_start) + 1)
+            if config.loop_enabled else config.num_layers
+        ),
         "state": f"BLOCKED_SOURCE_SCHEMA_{'_'.join(blocked_sources)}" if blocked_sources else "INFRASTRUCTURE_READY",
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_commit": _git_commit(),
@@ -403,6 +425,15 @@ def validate_freeze_manifest(manifest: dict[str, Any], *, strict_files: bool = T
         raise ValueError("freeze manifest does not declare the 100B trajectory")
     if manifest["trajectory"]["preview_pause_tokens"] != PREVIEW_PAUSE_TOKENS:
         raise ValueError("freeze manifest preview pause must be 10B")
+    expected_variant = "loop40_shared_middle" if config.loop_enabled else "baseline20"
+    if manifest.get("run_variant", expected_variant) != expected_variant:
+        raise ValueError("freeze manifest run variant does not match its architecture")
+    if int(manifest.get("architecture_visits", config.num_layers)) != (
+        config.num_layers + (config.loop_middle_passes - 1)
+        * (int(config.loop_middle_end) - int(config.loop_middle_start) + 1)
+        if config.loop_enabled else config.num_layers
+    ):
+        raise ValueError("freeze manifest visit count does not match its architecture")
     if manifest["data_view"].get("sequence_length") != DEFAULT_SEQUENCE_LENGTH:
         raise ValueError("freeze manifest must use the static 2048 sequence shape")
     if strict_files and manifest["tokenizer"].get("spec_sha256"):

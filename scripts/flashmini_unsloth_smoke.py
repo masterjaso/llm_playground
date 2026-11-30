@@ -83,12 +83,17 @@ def main() -> None:
             architecture_version=3,
             vocab_size=64,
             d_model=32,
-            num_layers=8,
+            num_layers=20,
             num_heads=2,
             head_dim=16,
+            attention_layers=[3, 7],  # keep the one-based KVC pair at layers 4 and 8
             hc_lowrank=8,
             max_seq_len=128,
             use_ple=True,
+            loop_middle_start=9,
+            loop_middle_end=18,
+            loop_middle_passes=3,
+            loop_gate_init_logit=-8.0,
             moe=MoEConfig(num_experts=4, top_k=2, expert_intermediate=48),
             gdn=GatedDeltaNetConfig(d_state=8, chunk_size=4),
             ple=PLEConfig(
@@ -242,6 +247,83 @@ def main() -> None:
         raise RuntimeError(f"Integration probe failed; see {args.output / 'report.json'}")
     if not loss_values or not all(math.isfinite(value) for value in loss_values):
         raise RuntimeError("Integration probe did not record finite training losses")
+
+    # Reload the saved artifact through the same Hugging Face route used by local players.
+    # bfloat16 matches the precision used by this Desktop training backend.
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    player = AutoModelForCausalLM.from_pretrained(
+        args.output / "training",
+        trust_remote_code=True,
+        local_files_only=True,
+        torch_dtype=torch.bfloat16,
+    ).to("cuda").eval()
+    player_tokenizer = AutoTokenizer.from_pretrained(
+        args.output / "training", trust_remote_code=True, local_files_only=True
+    )
+    probe_ids = torch.tensor([[3, 5, 8, 10, 13, 17, 20, 22]], device="cuda")
+    tolerance = {"rtol": 2e-2, "atol": 2e-2}
+    with torch.inference_mode():
+        reference_logits = player.model(probe_ids)["logits"]
+
+        cache = None
+        chunk_logits = []
+        for begin, end in ((0, 3), (3, 6), (6, 8)):
+            result = player(
+                probe_ids[:, begin:end],
+                past_key_values=cache,
+                use_cache=True,
+                return_dict=True,
+            )
+            cache = result.past_key_values
+            chunk_logits.append(result.logits)
+        chunked_logits = torch.cat(chunk_logits, dim=1)
+
+        cache = None
+        token_logits = []
+        for position in range(probe_ids.shape[1]):
+            result = player(
+                probe_ids[:, position : position + 1],
+                past_key_values=cache,
+                use_cache=True,
+                return_dict=True,
+            )
+            cache = result.past_key_values
+            token_logits.append(result.logits)
+        decoded_logits = torch.cat(token_logits, dim=1)
+
+        prompt = probe_ids[:, :4]
+        generated = player.generate(prompt, max_new_tokens=3, do_sample=False)
+        manual_cache = None
+        current = prompt
+        manual_tokens = []
+        for _ in range(3):
+            result = player(
+                current,
+                past_key_values=manual_cache,
+                use_cache=True,
+                return_dict=True,
+            )
+            manual_cache = result.past_key_values
+            current = result.logits[:, -1].argmax(dim=-1, keepdim=True)
+            manual_tokens.append(current)
+        manual_generated = torch.cat((prompt, *manual_tokens), dim=1)
+
+    torch.testing.assert_close(chunked_logits, reference_logits, **tolerance)
+    torch.testing.assert_close(decoded_logits, reference_logits, **tolerance)
+    torch.testing.assert_close(generated, manual_generated)
+    difference = lambda values: float((values - reference_logits).abs().max().item())
+    report["player_validation"] = {
+        "status": "PASS",
+        "precision": "bfloat16",
+        "rtol": tolerance["rtol"],
+        "atol": tolerance["atol"],
+        "chunked_prefill_max_abs_logit_error": difference(chunked_logits),
+        "tokenwise_decode_max_abs_logit_error": difference(decoded_logits),
+        "generation_matches_cached_greedy": True,
+        "sample": player_tokenizer.decode(generated[0], skip_special_tokens=True),
+    }
+    (args.output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(
         json.dumps(
             {
@@ -251,6 +333,7 @@ def main() -> None:
                     "steps",
                     "weights_changed",
                     "peak_cuda_allocated_gib",
+                    "player_validation",
                 )
             },
             indent=2,

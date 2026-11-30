@@ -1,0 +1,48 @@
+# FlashMini-1B loop40 preallocation validation
+
+This records the checks completed before submitting the loop40 worker to a TPU
+queue. The saved XLA result is at
+`runs/flashmini/1b_loop40_kaggle/cpu_pjrt_loop40_preflight_v3/result_manifest.json`.
+
+## Architecture and inference checks
+
+- `tests/flashmini/test_loop40.py` exercises the 20-layer schedule: layers 1–8
+  once, layers 9–18 three times, and layers 19–20 once. It checks full-prompt,
+  chunked-prefill, and tokenwise cached-decode logits at `rtol=2e-4`,
+  `atol=2e-5`; KVC remains paired at layers 4 and 8.
+- The same test checks gradients on the shared middle weights and both gates,
+  HF save/reload and generation, and exact next-update reproduction after a
+  fresh-process checkpoint restore.
+- The focused validation group passed: 32 tests. The changed worker, controller,
+  model, and smoke-probe Python files also passed `py_compile`.
+
+## Packaged worker on pinned XLA 2.8 CPU SPMD
+
+The actual Kaggle worker entry point completed two optimizer updates under
+PyTorch `2.8.0+cpu` and PyTorch/XLA `2.8.0`, with SPMD enabled and a validated
+single-process CPU topology. Both losses were finite (`10.824622` and
+`10.732016`). Its production-data batch came from `common_pile_books` /
+`books_reference`, used the frozen tokenizer fingerprint, and contained eight
+rows of 16 real tokens. Gate and shared-middle gradient L1 values were nonzero
+(`1.841277e-5` and `0.005232`). The worker saved and reloaded step 2; the
+checkpoint SHA-256 was
+`6f7ab0e3bd64a2fa75acf5ee923c09aeb280779488b88ae30fe3d2ccc4d82711`.
+
+This CPU check validates the packaged code and checkpoint path. TPU topology,
+hardware compilation, and a full-model optimizer step still need to be checked
+inside the allocated v5e-8 session before relying on it for the long run.
+
+## Desktop player check and GGUF boundary
+
+The Unsloth Desktop backend trained the exact 20-layer tiny loop40 fixture for
+two updates (479,952 unique parameters); both losses were finite and its
+weights changed. The saved artifact reloaded through the Hugging Face player
+in bfloat16. Full-prompt logits matched chunked prefill and tokenwise cached
+decode with zero maximum absolute error, within `rtol=2e-2`, `atol=2e-2`.
+Greedy generation matched the cached decode path.
+
+The bundled `llama.cpp` converter was also tried on that exact fixture. It
+identifies `FlashMiniForCausalLM` and exits with “not supported”; no GGUF file
+was produced. A faithful GGUF export/player requires implementation of
+FlashMini's custom layers and loop behavior in that runtime. The Hugging Face
+checkpoint is the validated interim player artifact, not a GGUF.

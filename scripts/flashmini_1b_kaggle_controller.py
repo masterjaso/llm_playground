@@ -85,6 +85,8 @@ def prepare() -> int:
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     previous_state = json.loads(state_path().read_text()) if state_path().is_file() else {}
     manifest_path = RUN_DIR / "freeze_manifest.json"
+    config_path = Path(os.environ.get("FLASHMINI_1B_CONFIG", str(DEFAULT_CONFIG)))
+    run_id = os.environ.get("FLASHMINI_1B_RUN_ID", "flashmini-1b-foundation-v1")
     action = "created"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text())
@@ -105,13 +107,13 @@ def prepare() -> int:
                     "freeze contract changed after progress/checkpoint; refusing to "
                     "replace the resume identity (start a new run_id)"
                 )
-            manifest = freeze_manifest(manifest_path)
+            manifest = freeze_manifest(manifest_path, config_path=config_path, run_id=run_id)
             action = "recreated (" + ", ".join(stale_reasons) + ")"
         else:
             validate_freeze_manifest(manifest)
             action = "validated"
     else:
-        manifest = freeze_manifest(manifest_path)
+        manifest = freeze_manifest(manifest_path, config_path=config_path, run_id=run_id)
     (RUN_DIR / "status").mkdir(parents=True, exist_ok=True)
     state = {
         "schema_version": 1, "run_id": manifest["run_id"],
@@ -120,7 +122,7 @@ def prepare() -> int:
         "preview_pause_tokens": manifest["trajectory"]["preview_pause_tokens"],
         "tokens_seen": 0, "step": 0, "latest_checkpoint": None,
         "latest_checkpoint_sha256": None, "freeze_manifest": str(manifest_path),
-        "prepared_at_utc": utc_now(), "config_path": str(DEFAULT_CONFIG),
+        "prepared_at_utc": utc_now(), "config_path": str(config_path),
         "source_fingerprint": manifest.get("source_fingerprint"),
         "data_view_fingerprint": manifest.get("data_view", {}).get("fingerprint"),
         "checkpoint_dataset": load_env().get(
@@ -242,14 +244,18 @@ def _ensure_checkpoint_dataset() -> str:
     return handle
 
 
-def _ensure_worker_surface(*, smoke: bool = False) -> None:
+def _ensure_worker_surface(*, smoke: bool = False, smoke_then_train: bool = False) -> None:
+    if smoke and smoke_then_train:
+        raise ValueError("choose smoke-only or smoke-then-train, not both")
     WORKER_DIR.mkdir(parents=True, exist_ok=True)
     source_handle = _publish_source_dataset()
     checkpoint_handle = _ensure_checkpoint_dataset()
     machine_shape = load_env().get("FLASHMINI_KAGGLE_MACHINE_SHAPE", "TpuV5E8")
     metadata = {
         "id": KERNEL_ID,
-        "title": "FlashMini-1B TPU v5e-8 production worker",
+        "title": "FlashMini-1B Loop40 TPU v5e-8 worker"
+        if os.environ.get("FLASHMINI_1B_RUN_ID") == "flashmini-1b-loop40-v1"
+        else "FlashMini-1B TPU v5e-8 production worker",
         "code_file": "flashmini_1b_kaggle_worker.ipynb",
         "language": "python", "kernel_type": "notebook",
         "is_private": True, "enable_gpu": False, "enable_tpu": True,
@@ -260,7 +266,9 @@ def _ensure_worker_surface(*, smoke: bool = False) -> None:
     }
     (WORKER_DIR / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2))
     # Keep a thin one-cell notebook; the real worker code mounts via dataset.
-    smoke_arg = ", '--smoke'" if smoke else ""
+    worker_arg = ", '--smoke'" if smoke else (
+        ", '--smoke-then-train'" if smoke_then_train else ""
+    )
     notebook = {
         "nbformat": 4, "nbformat_minor": 5,
         "metadata": {
@@ -289,7 +297,7 @@ def _ensure_worker_surface(*, smoke: bool = False) -> None:
                 "if bundle is None:\n",
                 "    raise RuntimeError('FlashMini worker bundle is not mounted under /kaggle/input or /kaggle/working')\n",
                 "sys.path.insert(0, str(bundle / 'src'))\n",
-                "sys.argv = ['flashmini_1b_kaggle_worker.py', '--run-dir', '/kaggle/working/flashmini_run', '--freeze-manifest', str(bundle / 'freeze_manifest.json')" + smoke_arg + "]\n",
+                "sys.argv = ['flashmini_1b_kaggle_worker.py', '--run-dir', '/kaggle/working/flashmini_run', '--freeze-manifest', str(bundle / 'freeze_manifest.json')" + worker_arg + "]\n",
                 "runpy.run_path(str(bundle / 'flashmini_1b_kaggle_worker.py'), run_name='__main__')\n",
             ],
         }],
@@ -307,9 +315,12 @@ def _ensure_worker_surface(*, smoke: bool = False) -> None:
     _copytree_clean(REPO_ROOT / "src", bundled_src)
 
 
-def run_remote(*, dry_run: bool = False, max_wait: int = 22_200, smoke: bool = False) -> int:
+def run_remote(
+    *, dry_run: bool = False, max_wait: int = 22_200, smoke: bool = False,
+    smoke_then_train: bool = False,
+) -> int:
     state = load_state()
-    _ensure_worker_surface(smoke=smoke)
+    _ensure_worker_surface(smoke=smoke, smoke_then_train=smoke_then_train)
     if dry_run:
         print(f"would push {WORKER_DIR} as {KERNEL_ID}")
         return 0
@@ -536,6 +547,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--max-wait", type=int, default=22_200)
     p_run.add_argument("--smoke", action="store_true", help="run only the bounded TPU infrastructure smoke gate")
+    p_run.add_argument(
+        "--smoke-then-train", action="store_true",
+        help="run the bounded smoke gate, then train in the same TPU allocation",
+    )
     p_status = sub.add_parser("status")
     p_status.add_argument("--json", action="store_true")
     p_watch = sub.add_parser("watch")
@@ -551,7 +566,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "prepare":
         return prepare()
     if args.command == "run":
-        return run_remote(dry_run=args.dry_run, max_wait=args.max_wait, smoke=args.smoke)
+        return run_remote(
+            dry_run=args.dry_run, max_wait=args.max_wait, smoke=args.smoke,
+            smoke_then_train=args.smoke_then_train,
+        )
     if args.command == "status":
         return show_status(args.json)
     if args.command == "watch":

@@ -5,7 +5,7 @@ and forward math.  This module supplies the small Transformers surface needed by
 HF trainers and ``AutoModelForCausalLM``.  Native FlashMini has no KV cache and
 its causal attention does not consume an arbitrary attention mask, so this
 adapter handles contiguous right padding by evaluating each non-padded row at
-its true length.
+its true length. The loop40 architecture also exposes a native per-visit cache.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
+from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 # Keep these imports absolute.  Transformers' custom-object exporter scans
@@ -52,6 +53,10 @@ _NATIVE_FIELDS = (
     "hc_count",
     "hc_lowrank",
     "rope_theta",
+    "loop_middle_start",
+    "loop_middle_end",
+    "loop_middle_passes",
+    "loop_gate_init_logit",
 )
 
 
@@ -158,6 +163,10 @@ class FlashMiniConfig(PretrainedConfig):
         hc_count: int = 4,
         hc_lowrank: int | None = None,
         rope_theta: float = 10000.0,
+        loop_middle_start: int | None = None,
+        loop_middle_end: int | None = None,
+        loop_middle_passes: int = 1,
+        loop_gate_init_logit: float = -8.0,
         **kwargs: Any,
     ) -> None:
         kwargs.setdefault("tie_word_embeddings", True)
@@ -188,6 +197,10 @@ class FlashMiniConfig(PretrainedConfig):
                 "hc_count": hc_count,
                 "hc_lowrank": hc_lowrank,
                 "rope_theta": rope_theta,
+                "loop_middle_start": loop_middle_start,
+                "loop_middle_end": loop_middle_end,
+                "loop_middle_passes": loop_middle_passes,
+                "loop_gate_init_logit": loop_gate_init_logit,
             }
         )
         # Store normalized plain values so config.json can reconstruct the exact
@@ -201,7 +214,7 @@ class FlashMiniConfig(PretrainedConfig):
         self.max_position_embeddings = native.max_seq_len
         self.intermediate_size = native.moe.expert_intermediate
         self.tie_word_embeddings = True
-        self.use_cache = False
+        self.use_cache = bool(native.loop_enabled)
         self.gradient_checkpointing = False
         self._flashmini_native_config = _native_values(native)
 
@@ -381,7 +394,7 @@ def _rebuild_native_runtime_buffers(model: FlashMiniModel) -> None:
             _replace_runtime_buffer(module, "orders", torch.tensor(orders), device)
 
 
-class FlashMiniForCausalLM(PreTrainedModel):
+class FlashMiniForCausalLM(PreTrainedModel, GenerationMixin):
     """HF ``PreTrainedModel`` wrapper around the unchanged native model."""
 
     config_class = FlashMiniConfig
@@ -419,6 +432,92 @@ class FlashMiniForCausalLM(PreTrainedModel):
 
     def set_output_embeddings(self, new_embeddings: nn.Linear) -> None:
         self.model.head = new_embeddings
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        max_new_tokens: int = 20,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        """Generate with FlashMini's native per-visit cache for loop40.
+
+        Transformers' generic ``DynamicCache`` represents one attention KV
+        history per layer. FlashMini needs a separate history for every visit,
+        including Gated DeltaNet state, so generation uses the native cache
+        dictionary instead of converting it to a generic cache object.
+        """
+        if input_ids.ndim != 2 or input_ids.dtype != torch.long or input_ids.shape[1] == 0:
+            raise ValueError("generate input_ids must be non-empty rank-two int64")
+        if max_new_tokens < 0 or temperature <= 0 or top_k < 0:
+            raise ValueError("max_new_tokens, temperature, and top_k must be nonnegative/positive")
+        if max_new_tokens == 0:
+            return input_ids
+
+        looped = self.config.native_config.loop_enabled
+        eos = getattr(self.config, "eos_token_id", None) if eos_token_id is None else int(eos_token_id)
+        generated = input_ids.to(next(self.parameters()).device)
+        current = generated
+        cache = None
+        for _ in range(max_new_tokens):
+            output = self(
+                current,
+                past_key_values=cache,
+                use_cache=looped,
+                return_dict=True,
+            )
+            logits = output.logits[:, -1, :]
+            if do_sample:
+                scores = logits / float(temperature)
+                if top_k:
+                    threshold = scores.topk(min(top_k, scores.shape[-1]), dim=-1).values[:, -1:]
+                    scores = scores.masked_fill(scores < threshold, float("-inf"))
+                next_token = torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
+            else:
+                next_token = logits.argmax(dim=-1, keepdim=True)
+            generated = torch.cat((generated, next_token), dim=1)
+            if eos is not None and bool((next_token == eos).all().item()):
+                break
+            if looped:
+                cache = output.past_key_values
+                current = next_token
+            else:
+                current = generated
+        return generated
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: Any = None,
+        attention_mask: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if not self.config.native_config.loop_enabled:
+            return {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "use_cache": False,
+            }
+        tokens_seen = int(past_key_values.get("tokens_seen", 0)) if isinstance(past_key_values, Mapping) else 0
+        if tokens_seen:
+            input_ids = input_ids[:, tokens_seen:]
+        if input_ids.shape[1] == 0:
+            input_ids = input_ids[:, -1:]
+        position_ids = torch.arange(
+            tokens_seen, tokens_seen + input_ids.shape[1], device=input_ids.device
+        ).expand(input_ids.shape[0], -1)
+        return {
+            "input_ids": input_ids,
+            "past_key_values": past_key_values,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "use_cache": True if use_cache is None else use_cache,
+        }
 
     def tie_weights(
         self,
@@ -495,16 +594,21 @@ class FlashMiniForCausalLM(PreTrainedModel):
             raise ValueError("labels must have the same rank and shape as input_ids")
         if labels is not None and labels.dtype != torch.long:
             labels = labels.to(torch.long)
-        if past_key_values is not None:
-            raise ValueError("FlashMini has no KV-cache implementation; past_key_values is unsupported")
-        if use_cache:
-            raise ValueError("FlashMini has no KV-cache implementation; use_cache must be false")
+        effective_use_cache = self.config.use_cache if use_cache is None else bool(use_cache)
+        if (past_key_values is not None or effective_use_cache) and not self.config.native_config.loop_enabled:
+            raise ValueError(
+                "FlashMini has no KV-cache on the baseline architecture; "
+                "past_key_values/use_cache require loop40"
+            )
         if output_attentions or output_hidden_states:
             raise ValueError("FlashMini HF adapter does not expose attention or hidden-state collections")
         if position_ids is not None:
             if position_ids.ndim != 2 or tuple(position_ids.shape) != tuple(input_ids.shape):
                 raise ValueError("position_ids must match input_ids when supplied")
-            expected = torch.arange(input_ids.shape[1], device=position_ids.device).expand_as(position_ids)
+            offset = int(past_key_values.get("tokens_seen", 0)) if isinstance(past_key_values, Mapping) else 0
+            expected = torch.arange(
+                offset, offset + input_ids.shape[1], device=position_ids.device
+            ).expand_as(position_ids)
             if not torch.equal(position_ids, expected):
                 raise ValueError("FlashMini accepts only implicit contiguous position_ids")
         if kwargs:
@@ -515,10 +619,22 @@ class FlashMiniForCausalLM(PreTrainedModel):
         if attention_mask is None:
             lengths = [steps] * batch
             mask = torch.ones((batch, steps), dtype=torch.bool, device=input_ids.device)
+        elif (past_key_values is not None or effective_use_cache) and attention_mask.ndim == 2 \
+                and attention_mask.shape[0] == batch and attention_mask.shape[1] >= steps:
+            if not bool(attention_mask.to(torch.bool).all()):
+                raise ValueError("cached FlashMini decoding does not support right padding")
+            lengths = [steps] * batch
+            mask = torch.ones((batch, steps), dtype=torch.bool, device=input_ids.device)
         else:
             lengths = _validate_right_padding(attention_mask, batch, steps)
             mask = attention_mask.to(device=input_ids.device, dtype=torch.bool)
-        logits, stats_rows = self._native_logits_and_stats(input_ids, lengths)
+        cache = past_key_values
+        if cache is not None or effective_use_cache:
+            native = self.model.forward_cached(input_ids, cache=cache)
+            logits, stats_rows = native["logits"], [native["stats"]]
+            cache = native["cache"]
+        else:
+            logits, stats_rows = self._native_logits_and_stats(input_ids, lengths)
         aux = _aggregate_router_aux(stats_rows, device=logits.device)
 
         loss = None
@@ -541,8 +657,12 @@ class FlashMiniForCausalLM(PreTrainedModel):
         if return_dict is None:
             return_dict = bool(self.config.use_return_dict)
         if not return_dict:
-            return ((loss, logits) if loss is not None else (logits,))
-        return FlashMiniCausalLMOutput(loss=loss, logits=logits, router_aux_loss=aux)
+            values = (loss, logits) if loss is not None else (logits,)
+            return values + ((cache,) if (effective_use_cache or past_key_values is not None) else ())
+        return FlashMiniCausalLMOutput(
+            loss=loss, logits=logits, router_aux_loss=aux,
+            past_key_values=cache if (effective_use_cache or past_key_values is not None) else None,
+        )
 
     def save_pretrained(self, save_directory: str | Path, *args: Any, **kwargs: Any) -> None:
         _ensure_auto_map(self.config)

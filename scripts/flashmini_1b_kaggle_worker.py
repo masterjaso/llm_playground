@@ -39,7 +39,10 @@ REPO = _find_repo()
 sys.path.insert(0, str(REPO / "src"))
 
 
-def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
+def _run_reduced_smoke(
+    *, topology: dict, allow_local_cpu: bool, manifest: dict | None = None,
+    run_dir: Path | None = None,
+) -> dict:
     """Exercise the accepted model path with a fixed, shape-reduced update.
 
     The full 1B worker is never replaced by this probe.  The probe exists so a
@@ -63,27 +66,31 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
     config = FlashMiniConfig(
         architecture_version=3,
         experiment_mode="screening",
-        vocab_size=257,
+        vocab_size=50257,
         d_model=32,
         num_layers=4,
         num_heads=2,
         head_dim=16,
         gdn_per_attention=1,
-        attention_layers=[1, 3],
+        attention_layers=[0, 1],
         max_seq_len=16,
         use_hyperconnection=True,
         hc_count=4,
         hc_lowrank=4,
+        loop_middle_start=3,
+        loop_middle_end=3,
+        loop_middle_passes=3,
+        loop_gate_init_logit=-8.0,
         use_ple=True,
         moe=MoEConfig(num_experts=2, top_k=1, shared_experts=1, expert_intermediate=32),
         gdn=GatedDeltaNetConfig(d_state=16, chunk_size=8, residual_in_mixer=False),
         ple=PLEConfig(
             ngram=3,
-            ngram_vocab_size_base=257,
+            ngram_vocab_size_base=50257,
             heads_per_ngram=2,
             embed_dim=64,
             injection_layer=0,
-            eos_id=256,
+            eos_id=50256,
             offload="gpu",
             sparse=False,
         ),
@@ -111,8 +118,58 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
         model = FlashMiniModel(config).to(device)
         batch_size = 2
     optimizer = build_optimizer(model, lr=1e-3)
-    input_ids = torch.randint(0, config.vocab_size, (batch_size, config.max_seq_len), device=device)
-    labels = torch.roll(input_ids, -1, dims=1)
+    production_data = None
+    if manifest is not None:
+        if run_dir is None:
+            raise ValueError("run_dir is required to read a production-data smoke batch")
+        import numpy as np
+
+        from flashmini.data_v4.packing import encode_text
+
+        stream = _build_virtual_stream(manifest, run_dir, window_documents=1)
+        domain, source, source_cursor = stream.corpus.next_source_request()
+        sample_tokens = None
+        sample_row = None
+        for _ in range(8):
+            records, next_cursor = stream.reader(source, source_cursor, 1)
+            ordered = stream.corpus.ordered_records(source, records)
+            if ordered:
+                row = ordered[0]
+                text = row.get(source.text_field, row.get("text", ""))
+                if isinstance(text, str):
+                    # A bounded real-document prefix avoids tokenizing a
+                    # potentially huge book/web document during this smoke.
+                    values = encode_text(text[:1024], stream.tokenizer)
+                    eos = getattr(stream.tokenizer, "eos_token_id", None)
+                    if eos is not None:
+                        values.append(int(eos))
+                    if len(values) >= config.max_seq_len + 1:
+                        sample_tokens, sample_row = values, row
+                        break
+            source_cursor = next_cursor
+        if sample_tokens is None or sample_row is None:
+            raise RuntimeError("could not obtain a 17-token production-data prefix for the worker smoke")
+        sample_window = np.asarray(sample_tokens[: config.max_seq_len + 1], dtype=np.int64)
+        data_input = sample_window[:-1][None, :]
+        data_labels = sample_window[1:][None, :]
+        # Use real production token IDs in the compact architecture probe.
+        # Repeating the one fetched row keeps the SPMD batch shape static.
+        input_rows = np.repeat(data_input[:, : config.max_seq_len], batch_size, axis=0)
+        label_rows = np.repeat(data_labels[:, : config.max_seq_len], batch_size, axis=0)
+        input_ids = torch.as_tensor(input_rows, dtype=torch.long, device=device)
+        labels = torch.as_tensor(label_rows, dtype=torch.long, device=device)
+        production_data = {
+            "status": "READ_FROM_FROZEN_PRODUCTION_VIEW",
+            "domain": domain,
+            "source_id": source.source_id,
+            "document_id": str(sample_row.get("document_id", sample_row.get("id", ""))),
+            "tokens_used_per_row": config.max_seq_len,
+            "rows": batch_size,
+            "tokenizer_fingerprint": manifest["tokenizer"].get("fingerprint"),
+        }
+    else:
+        input_ids = torch.randint(0, config.vocab_size, (batch_size, config.max_seq_len), device=device)
+        labels = torch.roll(input_ids, -1, dims=1)
     if backend is not None:
         input_ids, labels = backend.shard_batch(input_ids, labels)
     losses: list[float] = []
@@ -123,14 +180,38 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
         if not bool(torch.isfinite(loss.detach()).item()):
             raise FloatingPointError("reduced smoke produced a non-finite loss")
         loss.backward()
-        finite_grads = True
+        finite_grad_flags: dict[torch.device, list[torch.Tensor]] = {}
         for parameter in model.parameters():
             if parameter.grad is None:
                 continue
             gradient = parameter.grad.coalesce().values() if parameter.grad.is_sparse else parameter.grad
-            finite_grads = finite_grads and bool(torch.isfinite(gradient.detach()).all().item())
-        if not finite_grads:
+            finite_grad_flags.setdefault(gradient.device, []).append(
+                torch.isfinite(gradient.detach()).all()
+            )
+        # Keep the SPMD smoke bounded: reading one scalar for every parameter
+        # forces a separate XLA synchronization for each leaf, which can turn a
+        # two-step validation into hundreds of device round trips.
+        if any(
+            not bool(torch.stack(flags).all().item())
+            for flags in finite_grad_flags.values()
+        ):
             raise FloatingPointError("reduced smoke produced a non-finite gradient")
+        if config.loop_enabled:
+            named = list(model.named_parameters())
+            gate_grad = [
+                parameter.grad for name, parameter in named
+                if "loop_gates" in name and parameter.grad is not None
+            ]
+            shared_grad = [
+                parameter.grad for name, parameter in named
+                if "blocks.2.mixer.w_gate.weight" in name and parameter.grad is not None
+            ]
+            gate_norm = sum(float(value.detach().float().abs().sum().item()) for value in gate_grad)
+            shared_norm = sum(float(value.detach().float().abs().sum().item()) for value in shared_grad)
+            if not gate_grad or gate_norm <= 0:
+                raise RuntimeError("reduced smoke did not produce a gradient for loop communication gates")
+            if not shared_grad or shared_norm <= 0:
+                raise RuntimeError("reduced smoke did not produce a gradient for shared middle-block weights")
         if backend is not None:
             backend.optimizer_step(optimizer)
             backend.mark_step()
@@ -187,10 +268,22 @@ def _run_reduced_smoke(*, topology: dict, allow_local_cpu: bool) -> dict:
         "device": str(device),
         "spmd_fsdp": "SMOKE_READY" if backend is not None else "NOT_RUN_CPU_ONLY",
         "checkpoint": checkpoint_smoke,
+        "production_data_batch": production_data,
+        "loop_schedule": {
+            "one_based_middle_layers": [config.loop_middle_start, config.loop_middle_end],
+            "middle_passes": config.loop_middle_passes,
+            "total_block_visits": config.num_layers + (config.loop_middle_passes - 1)
+            * (config.loop_middle_end - config.loop_middle_start + 1),
+            "loop_gate_parameters": config.loop_gate_parameter_count,
+            "gate_gradient_l1": gate_norm if config.loop_enabled else None,
+            "shared_middle_gradient_l1": shared_norm if config.loop_enabled else None,
+        },
     }
 
 
-def _build_virtual_stream(manifest: dict, run_dir: Path):
+def _build_virtual_stream(
+    manifest: dict, run_dir: Path, *, window_documents: int | None = None
+):
     """Construct the pinned HF-streaming view embedded in the freeze."""
     from flashmini.data_v4.source import stream_source_window
     from flashmini.data_v4.tokenizer import load_tokenizer
@@ -226,7 +319,10 @@ def _build_virtual_stream(manifest: dict, run_dir: Path):
         corpus,
         tokenizer=tokenizer,
         reader=reader,
-        window_documents=int(os.environ.get("FLASHMINI_WINDOW_DOCUMENTS", "64")),
+        window_documents=int(
+            window_documents if window_documents is not None
+            else os.environ.get("FLASHMINI_WINDOW_DOCUMENTS", "64")
+        ),
     )
 
 
@@ -455,8 +551,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-dir", default=os.environ.get("FLASHMINI_RUN_DIR", "/kaggle/working/flashmini_run"))
     parser.add_argument("--freeze-manifest", default=None)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--smoke-then-train", action="store_true")
     parser.add_argument("--allow-local-cpu", action="store_true")
     args = parser.parse_args(argv)
+    if args.smoke and args.smoke_then_train:
+        parser.error("choose --smoke or --smoke-then-train, not both")
+    run_smoke = args.smoke or args.smoke_then_train
 
     from flashmini.observability import StatusLogger, atomic_write_json
     from flashmini.production import validate_freeze_manifest
@@ -529,8 +629,12 @@ def main(argv: list[str] | None = None) -> int:
                     "PyTorch/XLA SPMD FSDP and distributed checkpoint support are "
                     "required; refusing unsharded 1B launch"
                 ) from exc
-        smoke = _run_reduced_smoke(topology=topology,
-                                   allow_local_cpu=args.allow_local_cpu or args.smoke) if args.smoke else None
+        smoke = _run_reduced_smoke(
+            topology=topology,
+            allow_local_cpu=args.allow_local_cpu or args.smoke,
+            manifest=manifest,
+            run_dir=run_dir,
+        ) if run_smoke else None
         if args.smoke:
             result = {
                 "status": "SMOKE_READY",
@@ -542,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             result = _run_official(manifest, run_dir, status, topology)
+            if smoke is not None:
+                result["preflight_smoke"] = smoke
         atomic_write_json(run_dir / "result_manifest.json", result)
         status.update(phase="complete", event="worker_complete",
                       global_exact_tokens=result.get("training", {}).get("exact_tokens", 0))

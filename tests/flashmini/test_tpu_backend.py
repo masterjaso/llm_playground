@@ -61,7 +61,9 @@ def test_spmd_backend_shards_batch_and_uses_local_optimizer_step():
         @staticmethod
         def mark_sharding(tensor, mesh, spec):
             recorded.append((mesh, spec))
-            return tensor
+            # XLA 2.8 returns a wrapper here; the backend must keep the
+            # original annotated tensor for model execution/checkpointing.
+            return object()
 
     backend = TPUBackend(TPUBackendConfig(world_size=8))
     backend.xm = types.SimpleNamespace(optimizer_step=lambda *args, **kwargs: (_ for _ in ()).throw(

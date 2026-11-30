@@ -189,6 +189,44 @@ def save_spmd_checkpoint(
         except ImportError as exc:
             raise RuntimeError("SPMD distributed checkpoint support is unavailable") from exc
         state_dict = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+        # torch_xla 2.8's SPMDSavePlanner calls XLA sharding inspection on
+        # every tensor leaf. Surface any host-resident optimizer/model tensor
+        # with its state path before the planner fails deep in pytree traversal.
+        from torch.utils._pytree import tree_flatten_with_path
+
+        import torch_xla
+        xla_ext = getattr(torch_xla, "_XLAC", None)
+        get_sharding_type = getattr(xla_ext, "_get_xla_sharding_type", None)
+        if callable(get_sharding_type):
+            non_xla_tensors = []
+            invalid_xla_tensors = []
+            for key_path, value in tree_flatten_with_path(state_dict)[0]:
+                if not isinstance(value, torch.Tensor):
+                    continue
+                if type(value).__module__.endswith("xla_sharded_tensor"):
+                    continue
+                if value.device.type != "xla":
+                    non_xla_tensors.append(
+                        f"{key_path!r}={type(value).__name__}@{value.device}"
+                    )
+                else:
+                    try:
+                        get_sharding_type(value)
+                    except Exception as exc:  # noqa: BLE001 - report path at the checkpoint boundary
+                        invalid_xla_tensors.append(
+                            f"{key_path!r}={type(value).__module__}.{type(value).__name__}"
+                            f"[{value.dtype},{tuple(value.shape)}]: {exc}"
+                        )
+            if non_xla_tensors:
+                raise RuntimeError(
+                    "SPMD checkpoint state contains non-XLA tensor leaves: "
+                    + "; ".join(non_xla_tensors[:12])
+                )
+            if invalid_xla_tensors:
+                raise RuntimeError(
+                    "SPMD checkpoint state contains tensors marked xla but not backed by XLA: "
+                    + "; ".join(invalid_xla_tensors[:12])
+                )
         dist_cp.save(
             state_dict=state_dict,
             storage_writer=dist_cp.FileSystemWriter(str(payload_dir)),

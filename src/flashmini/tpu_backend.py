@@ -331,10 +331,13 @@ class TPUBackend:
             raise RuntimeError("SPMD backend must be initialized before sharding a batch")
         if input_ids.ndim != 2 or labels.shape != input_ids.shape:
             raise ValueError("SPMD TPU batches require matching rank-two inputs and labels")
-        return (
-            self.xs.mark_sharding(input_ids, self.mesh, ("fsdp", None)),
-            self.xs.mark_sharding(labels, self.mesh, ("fsdp", None)),
-        )
+        # mark_sharding annotates the original XLA tensor in place. On XLA
+        # 2.8 its return value may be an XLAShardedTensor wrapper without the
+        # backing `global_tensor` attribute, so returning that wrapper breaks
+        # later model state and distributed checkpoint inspection.
+        self.xs.mark_sharding(input_ids, self.mesh, ("fsdp", None))
+        self.xs.mark_sharding(labels, self.mesh, ("fsdp", None))
+        return input_ids, labels
 
     def initialize_checkpoint_runtime(self) -> None:
         """Initialize the CPU process group required by SPMD distributed checkpointing."""
