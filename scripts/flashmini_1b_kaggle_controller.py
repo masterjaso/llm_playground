@@ -253,7 +253,7 @@ def _ensure_worker_surface(*, smoke: bool = False, smoke_then_train: bool = Fals
     machine_shape = load_env().get("FLASHMINI_KAGGLE_MACHINE_SHAPE", "TpuV5E8")
     metadata = {
         "id": KERNEL_ID,
-        "title": "FlashMini-1B Loop40 TPU v5e-8 worker"
+        "title": "FlashMini-1B Loop40 TPU v5e-8 Production Worker"
         if os.environ.get("FLASHMINI_1B_RUN_ID") == "flashmini-1b-loop40-v1"
         else "FlashMini-1B TPU v5e-8 production worker",
         "code_file": "flashmini_1b_kaggle_worker.ipynb",
@@ -264,6 +264,12 @@ def _ensure_worker_surface(*, smoke: bool = False, smoke_then_train: bool = Fals
         "dataset_sources": [source_handle, checkpoint_handle],
         "competition_sources": [], "enable_internet": True,
     }
+    title_slug = "-".join(metadata["title"].lower().split())
+    if title_slug != KERNEL_ID.split("/", 1)[1]:
+        raise ValueError(
+            f"Kaggle title {metadata['title']!r} maps to {title_slug!r}, "
+            f"not configured kernel slug {KERNEL_ID!r}"
+        )
     (WORKER_DIR / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2))
     # Keep a thin one-cell notebook; the real worker code mounts via dataset.
     worker_arg = ", '--smoke'" if smoke else (

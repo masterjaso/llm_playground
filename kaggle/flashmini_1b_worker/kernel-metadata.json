@@ -1,6 +1,6 @@
 {
   "id": "masterjaso/flashmini-1b-loop40-tpu-v5e-8-production-worker",
-  "title": "FlashMini-1B Loop40 TPU v5e-8 worker",
+  "title": "FlashMini-1B Loop40 TPU v5e-8 Production Worker",
   "code_file": "flashmini_1b_kaggle_worker.ipynb",
   "language": "python",
   "kernel_type": "notebook",
