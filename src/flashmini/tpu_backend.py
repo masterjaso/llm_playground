@@ -26,6 +26,7 @@ class TPUBackendConfig:
     static_shapes: bool = True
     dtype: str = "bfloat16"
     cache_dir: str = ""
+    enable_persistent_cache: bool = False
     compile_timeout_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
@@ -278,7 +279,7 @@ class TPUBackend:
             ("fsdp", "model"),
         )
         cache = None
-        if self.config.cache_dir and cache_identity:
+        if self.config.enable_persistent_cache and self.config.cache_dir and cache_identity:
             cache = XLACompileCache(self.config.cache_dir, identity=cache_identity).initialize()
         return {"topology": topology, "cache": cache, "device": str(self.device)}
 

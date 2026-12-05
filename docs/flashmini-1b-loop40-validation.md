@@ -13,7 +13,7 @@ queue. The saved XLA result is at
 - The same test checks gradients on the shared middle weights and both gates,
   HF save/reload and generation, and exact next-update reproduction after a
   fresh-process checkpoint restore.
-- The focused validation group passed: 32 tests. The changed worker, controller,
+- The focused validation group passed: 35 tests. The changed worker, controller,
   model, and smoke-probe Python files also passed `py_compile`.
 
 ## Packaged worker on pinned XLA 2.8 CPU SPMD
@@ -31,6 +31,27 @@ checkpoint SHA-256 was
 This CPU check validates the packaged code and checkpoint path. TPU topology,
 hardware compilation, and a full-model optimizer step still need to be checked
 inside the allocated v5e-8 session before relying on it for the long run.
+
+## First TPU allocation: compile failure and mitigation
+
+The first loop40 allocation did confirm a TPU v5e-8 topology with eight SPMD
+devices and PyTorch/XLA 2.8.0. However, the worker remained in its first XLA
+compile for about 2h16m: the final telemetry still showed compile count 0,
+optimizer step 0, and 0 tokens. The persistent compile cache in the Kaggle
+working directory reached 4,708,166,923 bytes. Heartbeats then failed with
+`ENOSPC`, the kernel ended in `ERROR`, and the remote checkpoint dataset still
+had a null `LATEST.json` pointer. No optimizer update or durable checkpoint was
+produced.
+
+The worker no longer initializes that persistent cache, and persistent XLA
+caching now requires explicit opt-in in `TPUBackendConfig`. This removes the
+observed unbounded disk growth. A successful full-model compile and optimizer
+step still need to be verified on a later allocation.
+
+After this change, all three `test_tpu_backend.py` checks passed and the root
+and packaged worker/backend files passed `py_compile`. The workstation does
+not have `torch_xla` or `transformers` installed, so the earlier packaged CPU
+SPMD end-to-end check has not been repeated after this cache-policy change.
 
 ## Desktop player check and GGUF boundary
 

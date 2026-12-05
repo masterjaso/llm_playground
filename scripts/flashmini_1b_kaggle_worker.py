@@ -407,7 +407,6 @@ def _run_official(manifest: dict, run_dir: Path, status, topology: dict) -> dict
     backend = TPUBackend(
         TPUBackendConfig(
             sequence_length=int(manifest["data_view"]["sequence_length"]),
-            cache_dir=str(run_dir / "xla_cache"),
         )
     )
     backend.initialize(cache_identity=identity)
@@ -560,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from flashmini.observability import StatusLogger, atomic_write_json
     from flashmini.production import validate_freeze_manifest
-    from flashmini.tpu_backend import XLACompileCache, discover_topology, validate_topology
+    from flashmini.tpu_backend import discover_topology, validate_topology
 
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -586,18 +585,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             topology = validate_topology(allow_local_cpu=args.allow_local_cpu or args.smoke)
-        identity = {
-            "git_commit": manifest.get("git_commit"),
-            "source_fingerprint": manifest.get("source_fingerprint"),
-            "model_config_sha256": manifest["model_config_sha256"],
-            "data_view_fingerprint": manifest["data_view"]["fingerprint"],
-            "tokenizer_fingerprint": manifest["tokenizer"].get("fingerprint"),
-            "xla_topology": topology.get("topology"),
-            "torch_version": topology.get("torch_version"),
-            "torch_xla_version": topology.get("torch_xla_version"),
-            "static_sequence_length": manifest["data_view"]["sequence_length"],
+        # The previous v5e-8 attempt wrote 4.7 GB of persistent XLA compile
+        # entries before its first optimizer update and then failed with
+        # ENOSPC. Leave this speed-only cache off on the production path.
+        cache = {
+            "enabled": False,
+            "reason": "persistent XLA cache disabled to bound worker disk use",
         }
-        cache = XLACompileCache(run_dir / "xla_cache", identity=identity).initialize()
         if not args.smoke and manifest.get("state") != "INFRASTRUCTURE_READY":
             raise RuntimeError(
                 f"freeze manifest is not runnable: {manifest.get('state')}; "
@@ -646,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             result = _run_official(manifest, run_dir, status, topology)
+            result["xla_cache"] = cache
             if smoke is not None:
                 result["preflight_smoke"] = smoke
         atomic_write_json(run_dir / "result_manifest.json", result)

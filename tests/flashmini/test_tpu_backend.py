@@ -8,6 +8,11 @@ import torch
 from flashmini.tpu_backend import TPUBackend, TPUBackendConfig
 
 
+def test_persistent_xla_cache_is_opt_in():
+    assert TPUBackendConfig().enable_persistent_cache is False
+    assert TPUBackendConfig(cache_dir="/tmp/xla-cache").enable_persistent_cache is False
+
+
 def test_spmd_backend_wraps_model_and_shards_forward_tensors(monkeypatch):
     recorded = {"shardings": [], "wrapper": None}
 
