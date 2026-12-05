@@ -71,7 +71,7 @@
   "architecture_version": 3,
   "architecture_visits": 40,
   "checkpoint_schema_version": 1,
-  "created_at_utc": "2026-11-30T04:24:56Z",
+  "created_at_utc": "2026-12-05T06:53:10Z",
   "data_view": {
     "blocked_sources": [],
     "bounded_host_cache": true,
@@ -306,7 +306,7 @@
     },
     "view_id": "flashmini-1b-virtual-foundation-v1"
   },
-  "git_commit": "69396243dbb08c7d25395f418455c7caf97729e7",
+  "git_commit": "f66ba826390f0f9fe59de5c9abc6880d3219cf18",
   "model_config_sha256": "15a09c47a67e83e6902f37ec1d59013515b20a9eb0fc224aeea836af60c6ee5a",
   "optimizer_policy": {
     "betas": [
@@ -379,7 +379,7 @@
     "world_size": 8
   },
   "schema_version": 1,
-  "source_fingerprint": "a9ea2c25105ee09da13da90f57fdd7216b998593cc1ccec1568a449a29273706",
+  "source_fingerprint": "25e3817e8e473e9e47046be29c180a425d19dd631520f0509d451c5cb6073c4c",
   "state": "INFRASTRUCTURE_READY",
   "tokenizer": {
     "eos_token_id": 50256,

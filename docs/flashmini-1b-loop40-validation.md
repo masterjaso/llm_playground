@@ -53,6 +53,15 @@ and packaged worker/backend files passed `py_compile`. The workstation does
 not have `torch_xla` or `transformers` installed, so the earlier packaged CPU
 SPMD end-to-end check has not been repeated after this cache-policy change.
 
+## Queue and error monitoring
+
+The first 6h10m controller window ended while kernel version 2 was still
+queued. The old watcher marked that as a quota pause and stopped polling. The
+controller now keeps queued work in `queued`, changes it to `failed` on Kaggle
+errors, and saves the error log when that transition occurs. Use its indefinite
+`watch` command for an already-submitted kernel; it no longer relies on the
+finite submission wait window.
+
 ## Desktop player check and GGUF boundary
 
 The Unsloth Desktop backend trained the exact 20-layer tiny loop40 fixture for

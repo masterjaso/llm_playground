@@ -423,7 +423,14 @@ def run_remote(
             persist_state(state)
             return 2
         time.sleep(30)
-    state.update({"status": "paused_quota", "last_kernel_status": last[-1000:]})
+    if "QUEUED" in last:
+        state.update({
+            "status": "queued",
+            "last_kernel_status": last[-1000:],
+            "external_blocker": "Kaggle still has the worker queued; no TPU VM has started",
+        })
+    else:
+        state.update({"status": "paused_quota", "last_kernel_status": last[-1000:]})
     persist_state(state)
     return 3
 
@@ -449,23 +456,55 @@ def refresh_kernel_status(state: dict[str, Any]) -> dict[str, Any]:
     result = run_kaggle(["kernels", "status", state.get("kernel_id", KERNEL_ID)], timeout=120)
     text = (result.stdout or result.stderr).strip()
     if text:
+        previous_status = state.get("status")
         state["last_kernel_status"] = text[-1000:]
         state["last_observed_utc"] = utc_now()
         if "QUEUED" in text:
-            if state.get("status") in {"prepared", "submitting", "training"}:
-                state["status"] = "paused_quota"
+            state["status"] = "queued"
             state["external_blocker"] = "Kaggle worker remains queued; no TPU VM has started"
-        elif "RUNNING" in text and state.get("status") in {"prepared", "paused_quota", "submitting"}:
+        elif "RUNNING" in text:
             state["status"] = "training"
+            state.pop("external_blocker", None)
+        elif "COMPLETE" in text:
+            state["status"] = "complete_pending_verification"
+            state.pop("external_blocker", None)
+        elif "ERROR" in text or "CANCEL" in text:
+            state["status"] = "failed"
+            state["failure"] = text[-1000:]
+            state.pop("external_blocker", None)
+            if previous_status != "failed" or not state.get("failure_logs_path"):
+                logs = run_kaggle(
+                    ["kernels", "logs", state.get("kernel_id", KERNEL_ID)],
+                    timeout=180,
+                )
+                captured = (logs.stdout or logs.stderr or "")
+                if captured:
+                    log_dir = RUN_DIR / "failure_logs"
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    log_path = log_dir / f"kernel_error_{stamp}.txt"
+                    log_path.write_text(captured, encoding="utf-8")
+                    state["failure_logs_path"] = str(log_path)
     persist_state(state)
     return state
 
 
 def watch(interval: float = 30.0, *, once: bool = False) -> int:
+    last_summary = None
+    last_printed = 0.0
     while True:
         state = load_state()
         refresh_kernel_status(state)
-        show_status(False)
+        summary = tuple(state.get(key) for key in (
+            "status", "step", "tokens_seen", "latest_checkpoint_sha256", "failure",
+        ))
+        now = time.monotonic()
+        if once or summary != last_summary or now - last_printed >= 300.0:
+            show_status(False)
+            if state.get("failure_logs_path"):
+                print(f"failure_logs={state['failure_logs_path']}")
+            last_summary = summary
+            last_printed = now
         if once:
             return 0
         time.sleep(max(1.0, interval))
