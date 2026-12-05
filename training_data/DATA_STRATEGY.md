@@ -75,6 +75,25 @@ Optional ready-made mixes (SmolLM-Corpus and similar) may be used for smoke
 work. They do not replace the pinned FlashMini source lock unless adopted in
 a recipe revision.
 
+## Potential source for consolidation review
+
+[Atlantic-CC v1.0](https://huggingface.co/datasets/commoncrawl/atlantic-cc-v1.0)
+is a watchlist candidate for consolidating some general-web inputs. Its
+dataset card reports 17.1T tokens from 8.58M Common Crawl WARCs spanning
+2013–2026. The card describes LLM-guided generative curation distilled into a
+three-classifier cascade, global deduplication, and a separate `contaminated`
+split for evaluation overlaps. The release is distributed under
+[Common Crawl's terms of use](https://commoncrawl.org/terms-of-use), and the
+card reports about 22.8 TB. The full Hub viewer currently exceeds its job
+duration, so scale and usable counts need to be checked from release metadata
+and bounded streaming samples.
+
+This is a candidate only, not an enabled source or a change to the locked
+stream-from-upstream policy. Before adoption, pin an immutable revision and
+review source overlap with FineWeb/FineWeb-Edu, language and domain coverage,
+contamination handling, licensing obligations, and operational cost. See the
+[Atlantic-CC paper](https://arxiv.org/abs/2612.02061).
+
 ## What is frozen vs paused
 
 | Artifact | Status |

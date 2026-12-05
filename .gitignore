@@ -21,6 +21,7 @@ runs/
 checkpoints/
 reports/flashmini/*.jsonl
 reports/flashmini/eval/
+/unsloth_compiled_cache/
 
 # Global-backed repos keep only the project beacon under .nsp/; runtime lives in NSP global homes.
 !.nsp/

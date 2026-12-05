@@ -21,6 +21,17 @@ sources stay recipe-only unless terms explicitly permit redistribution.
 | `nemotron_code` | nvidia/Nemotron-Pretraining-Code-v1 | `01393d3bd890` | code | `SOURCE_BLOCKED` | gated_recipe_only | terms not accepted |
 | `nemotron_math` | nvidia/Nemotron-CC-Math-v1 | `397a2502f202` | math_stem | `SOURCE_BLOCKED` | gated_recipe_only | terms not accepted |
 
+## Potential source candidates (not enabled or pinned)
+
+| Candidate | Dataset | Reported scale | Curation and status |
+|---|---|---|---|
+| `atlantic_cc_v1` | [commoncrawl/atlantic-cc-v1.0](https://huggingface.co/datasets/commoncrawl/atlantic-cc-v1.0) | Dataset card reports 17.1T tokens and about 22.8 TB from 8.58M Common Crawl WARCs (2013–2026) | LLM-guided curation distilled into a fastText → pooled transformer → ModernBERT cascade, followed by global deduplication and a separate `contaminated` split. Watchlist only; evaluate as a possible consolidation for `general_web`. |
+
+Before adoption, pin an immutable revision and verify release counts, streaming
+cost, language/domain mix, contamination handling, overlap with FineWeb and
+FineWeb-Edu, and Common Crawl terms. This entry does not change corpus-v1,
+source locks, or recipes.
+
 ## Corpus-v1 composition
 
 | Domain | Estimated tokens | Share |
