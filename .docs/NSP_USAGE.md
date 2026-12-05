@@ -83,7 +83,7 @@ Advanced graph/frontmatter commands remain available for deterministic layer mai
 
 ## Predictive PIV
 
-Meaningful work still uses ATDD and Plan → Implement → Validate. During Plan, select prediction depth adaptively: `none` for direct or already-clear low-risk work, `compact` for uncertain/risky/high-impact work, and `expanded` only when alternatives or diagnostic probes improve a decision. Acceptance criteria define the destination; a Prediction Contract describes the expected path and is not a reasoning transcript.
+Meaningful work still uses ATDD and Plan → Implement → Validate. During Plan, select prediction depth adaptively: `none` for direct or already-clear low-risk work, `compact` for uncertain/risky/high-impact work, and `expanded` only when alternatives or diagnostic probes improve a decision. Success Criteria define the destination; a Prediction Contract describes the expected path and is not a reasoning transcript.
 
 Activate a contract before implementation. During Validate, record exactly one result classifier (`expected-match`, `benign-deviation`, `scope-discovery`, `counterexample`, or `invalid-validation`) in the same run. Material contradictions require re-planning or a revised/abandoned hypothesis and block completion until resolved. Resume from compact current-run evidence rather than chat history; temporary predictions are not durable project truth.
 

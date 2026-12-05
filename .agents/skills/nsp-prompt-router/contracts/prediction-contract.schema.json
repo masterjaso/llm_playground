@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nehemiah-steward-protocol.local/contracts/prediction-contract.schema.json",
   "title": "NSP Prediction Contract",
-  "description": "Standalone bounded prediction artifact. Acceptance criteria remain outside this contract.",
+  "description": "Standalone bounded prediction artifact. Success Criteria remain outside this contract.",
   "type": "object",
   "required": [
     "schemaVersion", "kind", "nspProvenance", "runId", "phaseOrPivId", "mode",

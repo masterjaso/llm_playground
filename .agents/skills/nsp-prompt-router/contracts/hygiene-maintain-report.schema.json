@@ -33,6 +33,8 @@
         "ready": { "type": "boolean" },
         "totalItems": { "type": "number" },
         "completeItems": { "type": "number" },
+        "directItems": { "type": "number" },
+        "relatedOnlyPhaseReviews": { "type": "number" },
         "blockers": { "type": "array", "items": { "type": "string" } },
         "statePath": { "type": "string" }
       }

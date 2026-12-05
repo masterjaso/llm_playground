@@ -2,7 +2,7 @@
 
 Use for EPIC/WORKSTREAM planning, material uncertainty, or an explicit discovery
 requirement. Clear DIRECT and low-risk BOUNDED work remain exempt. An unchanged
-accepted contract resumes from its evidence instead of repeating full discovery.
+Task Contract resumes from its evidence instead of repeating full discovery.
 
 1. Extract scoped repository facts from producers, consumers, tests, schemas,
    commands, packaging/install surfaces, and public compatibility contracts.
@@ -44,7 +44,7 @@ flag is unchanged. Unrelated Git changes do not invalidate unchanged dependencie
 Historical accepted completion remains distinct from current discovery readiness.
 
 New capsules can declare `discoveryDependencies`: one `{gate, factIds}` binding
-for every acceptance gate. Gate names must be unique and match the capsule;
+for every Transition Gate. Gate names must be unique and match the capsule;
 each binding lists nonempty, unique verified fact IDs. Include all facts used by
 that gate's decisions. Resume reports affected fact and gate IDs without erasing
 historical acceptance. Unrelated stale facts do not block a bound capsule, but

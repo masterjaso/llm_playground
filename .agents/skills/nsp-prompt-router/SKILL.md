@@ -20,4 +20,4 @@ Validate `NSP_ENTRY_MODE: delegated` against `.agents/skills/nsp-prompt-router/c
 Return objective, class/rationale, persona, scope, receipt path, skill, and unresolved material decisions. The deterministic CLI ranks and validates data; the agent owns semantic routing. Missing substrate permits a narrow disclosed fallback, never invented graph facts.
 
 ## Boundaries
-Routing is a handoff, not another execution phase. Resume the accepted contract; changed evidence reopens only affected decisions. Do not expose internal skills as menu choices, load every reference, or create Ralph/capsules for clear DIRECT work.
+Routing is a handoff, not another execution phase. Resume the Task Contract; changed evidence reopens only affected decisions. Do not expose internal skills as menu choices, load every reference, or create Ralph/capsules for clear DIRECT work.

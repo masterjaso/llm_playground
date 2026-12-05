@@ -1,20 +1,20 @@
 ---
 name: nsp-acceptance-prover
-description: Qualifies completed controlled work against the accepted Work Capsule or Work Package with candidate-specific deterministic evidence before handoff or status closure. Use when a user asks to prove acceptance, run UAT, or verify a completed slice against its accepted gates. Do not use for implementation, repair, active defect diagnosis, planning, PR review, deployment, or production operation.
+description: Qualifies completed controlled work against the authorized Task Contract (accepted Work Capsule or Work Package scope) with candidate-specific deterministic evidence before handoff or status closure. Use when a user asks to prove Acceptance, run UAT, or verify a completed slice against its Success Criteria and declared gates. Do not use for implementation, repair, active defect diagnosis, planning, PR review, deployment, or production operation.
 ---
 
 # Acceptance Prover
 
 ## Outcome
 
-Prove that the delivered candidate satisfies the accepted Work Capsule or Work Package before it can advance through the controlled lifecycle. Acceptance is independent qualification, not construction-time PIV, repair, review, deployment, or production operation. Start from the accepted root contract, the active controlled run, the current candidate, and path-local safety. Resume from existing acceptance artifacts without rerouting or repeating Genesis.
+Prove that the delivered candidate satisfies the authorized Task Contract before it can advance through the controlled lifecycle. Acceptance is independent final qualification against Success Criteria, not construction-time PIV, repair, review, deployment, or production operation. Start from the authorized root Task Contract (accepted Work Capsule or Work Package scope), the active controlled run, the current candidate, and path-local safety. Resume from existing Acceptance artifacts without rerouting or repeating Genesis. Existing `acceptanceGates` and related wire fields remain compatibility names; they do not turn a local Validation Check into Acceptance.
 
 ## Workflow
 
 Read [execution.md](../nsp-prompt-router/references/execution.md) for bounded verification. In order:
 
-1. Confirm the accepted root contract, active top-level controlled run, `acceptancePolicy: "required"`, and delivered candidate. Do not invent acceptance gates or qualify work that was never delivered to disk.
-2. Derive and validate the immutable, revision-scoped Acceptance Plan from the accepted Work Capsule or Work Package. Record it before sweeping; the Plan is the authority for criterion identity, source gates, dependencies, contract revision, and acceptance cycle.
+1. Confirm the authorized root Task Contract, active top-level controlled run, `acceptancePolicy: "required"`, and delivered candidate. Do not invent Success Criteria or qualify work that was never delivered to disk.
+2. Derive and validate the immutable, revision-scoped Acceptance Plan from the accepted Work Capsule or Work Package. Record it before sweeping; the Plan is the authority for criterion identity, source gates (including compatibility `acceptanceGates` names), dependencies, contract revision, and acceptance cycle.
 3. Execute a complete dependency-aware Acceptance Sweep. Evaluate every independently runnable criterion in stable Plan order; one failure must not stop unrelated criteria. Record the exact evidence and candidate identity, then validate and record the Sweep.
 4. If the Sweep requires repair, use its generated Repair Set and routing record to hand failures to Build or Debug. Acceptance does not repair product code. After mutation, Maintain and a new complete Sweep are required.
 
@@ -24,13 +24,13 @@ DIRECT uses one bounded qualification action: enumerate the accepted criteria, g
 
 ## Acceptance Plan
 
-The accepted Work Capsule or Work Package is authoritative. Derive a revision-scoped Plan body at `.nsp/artifacts/runs/<runId>/acceptance/plans/PLAN-<contractRevision>.json` and record the validated current pointer at `.nsp/artifacts/runs/<runId>/acceptance/PLAN.json` from its declared acceptance gates without adding unrelated criteria. The Plan must:
+The accepted Work Capsule or Work Package is authoritative for the authorized Task Contract revision it represents. Derive a revision-scoped Plan body at `.nsp/artifacts/runs/<runId>/acceptance/plans/PLAN-<contractRevision>.json` and record the validated current pointer at `.nsp/artifacts/runs/<runId>/acceptance/PLAN.json` from its declared Transition Gates (`acceptanceGates` compatibility field) without adding unrelated criteria. The Plan must:
 
-- cover every accepted gate, with each criterion bound to its exact `sourceGate`;
+- cover every accepted gate / Success Criterion binding, with each criterion bound to its exact `sourceGate`;
 - use unique criterion IDs and only declared `dependsOn` criterion IDs, with no dependency cycles; and
 - preserve the controlled run’s `runId`, `contractRef`, SHA-256 `contractDigest`, and `contractRevision`.
 
-Use `_nsp work acceptance plan validate` before `_nsp work acceptance plan record`. Revision Plan bodies are serialized and immutable; a different rewrite requires a new accepted contract revision. `work revise` removes the current pointer while preserving historical Plan bodies.
+Use `_nsp work acceptance plan validate` before `_nsp work acceptance plan record`. Revision Plan bodies are serialized and immutable; a different rewrite requires a new Task Contract revision. `work revise` removes the current pointer while preserving historical Plan bodies.
 
 ## Acceptance Sweep
 
@@ -60,4 +60,4 @@ Acceptance runs only in the active controlled run’s `accepting` phase. The Pla
 
 ## Boundaries
 
-Stay within the accepted contract. Do not extend criteria, alter the Work Capsule or Package to obtain a pass, repair product code, or treat acceptance as Review approval. Use local target-contained evidence only; do not use cloud or remote CI/CD, deployment, production operation, external trackers, or pull-request side effects as acceptance steps. Failed or blocked acceptance prevents completion. NSP stops at GIT-READY; it does not create or push a remote PR, synchronize an external tracker, trigger CI/CD, deploy, or publish.
+Stay within the Task Contract. Do not extend criteria, alter the Work Capsule or Package to obtain a pass, repair product code, or treat acceptance as Review approval. Use local target-contained evidence only; do not use cloud or remote CI/CD, deployment, production operation, external trackers, or pull-request side effects as acceptance steps. Failed or blocked acceptance prevents completion. NSP stops at GIT-READY; it does not create or push a remote PR, synchronize an external tracker, trigger CI/CD, deploy, or publish.

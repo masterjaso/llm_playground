@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nehemiah-steward-protocol.local/contracts/piv-decomposition.schema.json",
+  "title": "NSP Revision-Bound PIV Decomposition",
+  "description": "Flat PIV units and validation checks bound to one run and exact Task Contract revision. This metadata is beside, and does not alter, v1 Work Capsule or Result Receipt records.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "runId",
+    "capsuleId",
+    "taskContractRef",
+    "contractRevision",
+    "contractDigest",
+    "units",
+    "validationChecks"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "nsp-piv-decomposition" },
+    "runId": { "$ref": "#/$defs/identifier" },
+    "capsuleId": { "$ref": "#/$defs/identifier" },
+    "taskContractRef": { "$ref": "#/$defs/reference" },
+    "contractRevision": { "type": "integer", "minimum": 1 },
+    "contractDigest": { "$ref": "#/$defs/digest" },
+    "units": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": { "$ref": "#/$defs/unit" }
+    },
+    "validationChecks": {
+      "type": "array",
+      "maxItems": 512,
+      "items": { "$ref": "validation-check.schema.json" }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+    },
+    "reference": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "refs": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/reference" }
+    },
+    "requiredRefs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/reference" }
+    },
+    "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "textList": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/text" }
+    },
+    "unit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion", "kind", "pivId", "runId", "capsuleId", "taskContractRef",
+        "contractRevision", "contractDigest", "owner", "outcome", "exclusions", "scope",
+        "invariants", "successCriterionRefs", "sourceGateRefs", "parentCheckRefs", "dependsOn",
+        "validationCheckRefs"
+      ],
+      "anyOf": [
+        { "required": ["prerequisites"] },
+        { "required": ["setup"] }
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "nsp-piv-unit" },
+        "pivId": { "$ref": "#/$defs/identifier" },
+        "runId": { "$ref": "#/$defs/identifier" },
+        "capsuleId": { "$ref": "#/$defs/identifier" },
+        "taskContractRef": { "$ref": "#/$defs/reference" },
+        "contractRevision": { "type": "integer", "minimum": 1 },
+        "contractDigest": { "$ref": "#/$defs/digest" },
+        "owner": { "enum": ["piv", "capsule", "package", "phase", "ralph", "acceptance"] },
+        "outcome": { "$ref": "#/$defs/text" },
+        "exclusions": { "$ref": "#/$defs/textList" },
+        "scope": { "enum": ["structural", "unit", "component", "integration", "system", "unknown"] },
+        "invariants": { "$ref": "#/$defs/textList" },
+        "successCriterionRefs": { "$ref": "#/$defs/requiredRefs" },
+        "sourceGateRefs": { "$ref": "#/$defs/requiredRefs" },
+        "parentCheckRefs": { "$ref": "#/$defs/refs" },
+        "dependsOn": { "$ref": "#/$defs/refs" },
+        "prerequisites": { "$ref": "#/$defs/requiredRefs" },
+        "setup": { "$ref": "#/$defs/requiredRefs" },
+        "validationCheckRefs": { "$ref": "#/$defs/requiredRefs" },
+        "status": { "enum": ["planned", "ready", "in-progress", "validated", "blocked", "superseded"] },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "inputIdentity": { "$ref": "#/$defs/reference" },
+        "retryPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxAttempts"],
+          "properties": {
+            "maxAttempts": { "type": "integer", "minimum": 1 },
+            "sameFailureLimit": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "latestResult": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "evidenceRefs"],
+          "properties": {
+            "status": { "enum": ["PASS", "FAIL", "BLOCKED", "UNKNOWN"] },
+            "evidenceRefs": { "$ref": "#/$defs/refs" },
+            "observedAt": { "$ref": "#/$defs/reference" }
+          }
+        },
+        "blockers": { "$ref": "#/$defs/textList" },
+        "nextAction": { "$ref": "#/$defs/text" }
+      }
+    }
+  }
+}

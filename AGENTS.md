@@ -18,7 +18,7 @@ replacedBy:
 
 # Agent instructions
 
-NSP is external standalone tooling for agent-first software development through Context Management and Knowledge Discovery. Durable NSP context lives under root `.docs/`; `.nsp/skills/` holds assistant-facing NSP contracts, and `.nsp/artifacts/` is purgeable runtime output. Do not vendor NSP scripts into this repository and do not add NSP as a runtime dependency.
+NSP is external standalone tooling for agent-first software development through Context Management and Knowledge Discovery. Durable NSP context lives under root `.docs/`; `.agents/skills/` holds assistant-facing NSP contracts, and `.nsp/artifacts/` holds generated output and workflow evidence; inspect lifecycle protections before cleanup. Do not vendor NSP scripts into this repository and do not add NSP as a runtime dependency.
 
 Bot-only state uses concise structured values, stable IDs, evidence references and
 exact next actions. Keep one record per responsibility; avoid placeholders,

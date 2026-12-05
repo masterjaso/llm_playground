@@ -49,7 +49,7 @@
     },
     {
       "id": "nsp-acceptance-prover",
-      "intent": "Verify completed implementation slices against documented acceptance criteria with deterministic evidence before handoff or PR submission",
+      "intent": "Verify completed implementation slices against documented Success Criteria with deterministic evidence before handoff or PR submission",
       "brand": "prover"
     }
   ],
