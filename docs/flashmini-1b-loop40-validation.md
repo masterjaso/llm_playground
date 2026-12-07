@@ -76,3 +76,21 @@ identifies `FlashMiniForCausalLM` and exits with “not supported”; no GGUF fi
 was produced. A faithful GGUF export/player requires implementation of
 FlashMini's custom layers and loop behavior in that runtime. The Hugging Face
 checkpoint is the validated interim player artifact, not a GGUF.
+
+## Second TPU allocation: kernel died before training
+
+Kaggle kernel version 2 reached a v5e-8 allocation with PyTorch/XLA 2.8.0, but
+its status stayed at `xla_compile`, step 0 and 0 tokens for about 2h13m before
+Kaggle reported `Kernel died while waiting for execute reply`. The remote
+checkpoint dataset still has a null `LATEST.json`; no training update or
+durable checkpoint was created. The persistent-cache mitigation worked: the
+output contained no persistent XLA cache directory. Kaggle's log has no worker
+exception or root-cause traceback, and the controller monitor process had
+stopped before this terminal state was observed on Dec 7, 2026.
+
+The worker now records the active reduced-smoke operation around data loading,
+forward/loss synchronization, backward, gradient checks, optimizer updates,
+and checkpoint save/load. It also writes periodic Python thread stacks to
+`status/worker_stacks.log` in the Kaggle output bundle so a future kernel death
+should identify its last blocked call. This is diagnostic instrumentation; the
+next TPU compile and first optimizer step remain unverified.

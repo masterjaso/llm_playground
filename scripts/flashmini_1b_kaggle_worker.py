@@ -10,6 +10,7 @@ and a supported XLA sharding runtime are present.
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import platform
@@ -39,9 +40,20 @@ REPO = _find_repo()
 sys.path.insert(0, str(REPO / "src"))
 
 
+def _smoke_stage(status, operation: str, **details) -> None:
+    """Persist the last reduced-smoke operation before a potentially blocking XLA call."""
+    if status is not None:
+        status.emit(
+            "smoke_stage",
+            phase="xla_compile",
+            smoke_operation=operation,
+            **details,
+        )
+
+
 def _run_reduced_smoke(
     *, topology: dict, allow_local_cpu: bool, manifest: dict | None = None,
-    run_dir: Path | None = None,
+    run_dir: Path | None = None, status=None,
 ) -> dict:
     """Exercise the accepted model path with a fixed, shape-reduced update.
 
@@ -50,6 +62,7 @@ def _run_reduced_smoke(
     KVC construction, and one optimizer update before an official run is
     allowed to consume a quota window.
     """
+    _smoke_stage(status, "imports_start")
     import torch
 
     from flashmini.config import (
@@ -62,6 +75,7 @@ def _run_reduced_smoke(
     from flashmini.models import FlashMiniModel
     from flashmini.optim import build_optimizer
     from flashmini.tpu_backend import TPUBackend, TPUBackendConfig
+    _smoke_stage(status, "imports_complete")
 
     config = FlashMiniConfig(
         architecture_version=3,
@@ -106,9 +120,16 @@ def _run_reduced_smoke(
             world_size=world_size,
             sequence_length=config.max_seq_len,
         ))
+        _smoke_stage(status, "backend_initialize_start", world_size=world_size)
         backend.initialize()
+        _smoke_stage(status, "backend_initialize_complete")
         device = backend.device
-        model = backend.shard_model(FlashMiniModel(config))
+        _smoke_stage(status, "model_construct_start")
+        base_model = FlashMiniModel(config)
+        _smoke_stage(status, "model_construct_complete")
+        _smoke_stage(status, "model_shard_start")
+        model = backend.shard_model(base_model)
+        _smoke_stage(status, "model_shard_complete")
         batch_size = max(8, world_size)
     else:
         if not allow_local_cpu:
@@ -117,7 +138,9 @@ def _run_reduced_smoke(
         device = torch.device("cpu")
         model = FlashMiniModel(config).to(device)
         batch_size = 2
+    _smoke_stage(status, "optimizer_construct_start")
     optimizer = build_optimizer(model, lr=1e-3)
+    _smoke_stage(status, "optimizer_construct_complete")
     production_data = None
     if manifest is not None:
         if run_dir is None:
@@ -126,7 +149,9 @@ def _run_reduced_smoke(
 
         from flashmini.data_v4.packing import encode_text
 
+        _smoke_stage(status, "production_data_stream_start")
         stream = _build_virtual_stream(manifest, run_dir, window_documents=1)
+        _smoke_stage(status, "production_data_read_start")
         domain, source, source_cursor = stream.corpus.next_source_request()
         sample_tokens = None
         sample_row = None
@@ -149,6 +174,7 @@ def _run_reduced_smoke(
             source_cursor = next_cursor
         if sample_tokens is None or sample_row is None:
             raise RuntimeError("could not obtain a 17-token production-data prefix for the worker smoke")
+        _smoke_stage(status, "production_data_read_complete", domain=domain)
         sample_window = np.asarray(sample_tokens[: config.max_seq_len + 1], dtype=np.int64)
         data_input = sample_window[:-1][None, :]
         data_labels = sample_window[1:][None, :]
@@ -171,15 +197,23 @@ def _run_reduced_smoke(
         input_ids = torch.randint(0, config.vocab_size, (batch_size, config.max_seq_len), device=device)
         labels = torch.roll(input_ids, -1, dims=1)
     if backend is not None:
+        _smoke_stage(status, "batch_shard_start")
         input_ids, labels = backend.shard_batch(input_ids, labels)
+        _smoke_stage(status, "batch_shard_complete")
     losses: list[float] = []
-    for _ in range(2):
+    for smoke_step in range(2):
         optimizer.zero_grad(set_to_none=True)
+        _smoke_stage(status, "forward_start", smoke_step=smoke_step + 1)
         result = model(input_ids, labels=labels)
+        _smoke_stage(status, "forward_dispatched", smoke_step=smoke_step + 1)
         loss = result["loss"]
+        _smoke_stage(status, "loss_finiteness_sync_start", smoke_step=smoke_step + 1)
         if not bool(torch.isfinite(loss.detach()).item()):
             raise FloatingPointError("reduced smoke produced a non-finite loss")
+        _smoke_stage(status, "loss_finiteness_sync_complete", smoke_step=smoke_step + 1)
+        _smoke_stage(status, "backward_start", smoke_step=smoke_step + 1)
         loss.backward()
+        _smoke_stage(status, "backward_complete", smoke_step=smoke_step + 1)
         finite_grad_flags: dict[torch.device, list[torch.Tensor]] = {}
         for parameter in model.parameters():
             if parameter.grad is None:
@@ -191,11 +225,13 @@ def _run_reduced_smoke(
         # Keep the SPMD smoke bounded: reading one scalar for every parameter
         # forces a separate XLA synchronization for each leaf, which can turn a
         # two-step validation into hundreds of device round trips.
+        _smoke_stage(status, "gradient_finiteness_sync_start", smoke_step=smoke_step + 1)
         if any(
             not bool(torch.stack(flags).all().item())
             for flags in finite_grad_flags.values()
         ):
             raise FloatingPointError("reduced smoke produced a non-finite gradient")
+        _smoke_stage(status, "gradient_finiteness_sync_complete", smoke_step=smoke_step + 1)
         if config.loop_enabled:
             named = list(model.named_parameters())
             gate_grad = [
@@ -206,18 +242,26 @@ def _run_reduced_smoke(
                 parameter.grad for name, parameter in named
                 if "blocks.2.mixer.w_gate.weight" in name and parameter.grad is not None
             ]
+            _smoke_stage(status, "loop_gradient_sync_start", smoke_step=smoke_step + 1)
             gate_norm = sum(float(value.detach().float().abs().sum().item()) for value in gate_grad)
             shared_norm = sum(float(value.detach().float().abs().sum().item()) for value in shared_grad)
+            _smoke_stage(status, "loop_gradient_sync_complete", smoke_step=smoke_step + 1)
             if not gate_grad or gate_norm <= 0:
                 raise RuntimeError("reduced smoke did not produce a gradient for loop communication gates")
             if not shared_grad or shared_norm <= 0:
                 raise RuntimeError("reduced smoke did not produce a gradient for shared middle-block weights")
         if backend is not None:
+            _smoke_stage(status, "optimizer_step_start", smoke_step=smoke_step + 1)
             backend.optimizer_step(optimizer)
+            _smoke_stage(status, "optimizer_step_complete", smoke_step=smoke_step + 1)
+            _smoke_stage(status, "mark_step_start", smoke_step=smoke_step + 1)
             backend.mark_step()
+            _smoke_stage(status, "mark_step_complete", smoke_step=smoke_step + 1)
         else:
             optimizer.step()
+        _smoke_stage(status, "loss_value_sync_start", smoke_step=smoke_step + 1)
         losses.append(float(loss.detach().float().item()))
+        _smoke_stage(status, "loss_value_sync_complete", smoke_step=smoke_step + 1)
     aux_value = result["stats"].get("router_aux_loss", 0.0)
     if isinstance(aux_value, (list, tuple)):
         aux_value = torch.stack([
@@ -231,10 +275,13 @@ def _run_reduced_smoke(
         from flashmini.production import model_config_sha256
         from flashmini.production_checkpoint import load_spmd_checkpoint, save_spmd_checkpoint
 
+        _smoke_stage(status, "checkpoint_runtime_initialize_start")
         backend.initialize_checkpoint_runtime()
+        _smoke_stage(status, "checkpoint_runtime_initialize_complete")
         identity = {"model_config_sha256": model_config_sha256(config), "smoke": "spmd-fsdp"}
         with tempfile.TemporaryDirectory(prefix="flashmini-spmd-smoke-") as temporary:
             checkpoint_dir = Path(temporary) / "checkpoint_step_2"
+            _smoke_stage(status, "checkpoint_save_start")
             saved = save_spmd_checkpoint(
                 checkpoint_dir,
                 model=model,
@@ -245,17 +292,21 @@ def _run_reduced_smoke(
                 identity=identity,
                 data_cursor={"smoke": True},
             )
+            _smoke_stage(status, "checkpoint_save_complete")
+            _smoke_stage(status, "checkpoint_load_start")
             loaded = load_spmd_checkpoint(
                 checkpoint_dir,
                 model=model,
                 optimizer=optimizer,
                 expected_identity=identity,
             )
+            _smoke_stage(status, "checkpoint_load_complete")
             checkpoint_smoke = {
                 "status": "SMOKE_READY",
                 "checkpoint_sha256": saved["checkpoint_sha256"],
                 "loaded_step": loaded["step"],
             }
+    _smoke_stage(status, "complete")
     return {
         "sequence_length": config.max_seq_len,
         "batch_size": batch_size,
@@ -571,6 +622,32 @@ def main(argv: list[str] | None = None) -> int:
     status = StatusLogger(run_dir, run_id=manifest["run_id"],
                           heartbeat_interval=float(os.environ.get("FLASHMINI_HEARTBEAT_SECONDS", "60")))
     status.start()
+    diagnostic_handle = None
+    diagnostic_interval = int(os.environ.get("FLASHMINI_DIAGNOSTIC_DUMP_SECONDS", "900"))
+    if diagnostic_interval > 0:
+        # Kaggle reports a dead notebook kernel but can omit the worker's
+        # Python traceback. Periodic stacks preserve the blocked call site in
+        # the downloaded output bundle without depending on notebook stderr.
+        stack_path = run_dir / "status" / "worker_stacks.log"
+        try:
+            stack_path.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic_handle = stack_path.open("a", encoding="utf-8", buffering=1)
+            faulthandler.dump_traceback_later(
+                diagnostic_interval, repeat=True, file=diagnostic_handle
+            )
+            status.emit(
+                "stack_diagnostics_enabled",
+                phase="xla_compile",
+                interval_seconds=diagnostic_interval,
+                stack_log=str(stack_path),
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            faulthandler.cancel_dump_traceback_later()
+            if diagnostic_handle is not None:
+                diagnostic_handle.close()
+                diagnostic_handle = None
+            print(f"FLASHMINI_STACK_DIAGNOSTICS_UNAVAILABLE {exc}",
+                  file=sys.stderr, flush=True)
     # Discover after import so SPMD/PJRT chip counts are visible before the gate.
     initial_topology = discover_topology()
     status.update(phase="xla_compile", event="worker_start", global_exact_tokens=0,
@@ -623,11 +700,14 @@ def main(argv: list[str] | None = None) -> int:
                     "PyTorch/XLA SPMD FSDP and distributed checkpoint support are "
                     "required; refusing unsharded 1B launch"
                 ) from exc
+        if run_smoke:
+            status.emit("smoke_start", phase="xla_compile", topology=topology)
         smoke = _run_reduced_smoke(
             topology=topology,
             allow_local_cpu=args.allow_local_cpu or args.smoke,
             manifest=manifest,
             run_dir=run_dir,
+            status=status,
         ) if run_smoke else None
         if args.smoke:
             result = {
@@ -639,6 +719,7 @@ def main(argv: list[str] | None = None) -> int:
                 "python_version": platform.python_version(),
             }
         else:
+            status.emit("official_training_start", phase="xla_compile")
             result = _run_official(manifest, run_dir, status, topology)
             result["xla_cache"] = cache
             if smoke is not None:
@@ -659,6 +740,16 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
         return 2
     finally:
+        faulthandler.cancel_dump_traceback_later()
+        if diagnostic_handle is not None:
+            try:
+                diagnostic_handle.flush()
+            except OSError:
+                pass
+            try:
+                diagnostic_handle.close()
+            except OSError:
+                pass
         status.stop()
 
 
